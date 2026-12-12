@@ -7,9 +7,6 @@ authors:
   - Johannes Rabausch <mail@jrabausch.de>
 
 dependencies:
-  db:
-    github: crystal-lang/crystal-db
-    version: ~> 0.15
   sqlite3:
     github: crystal-lang/crystal-sqlite3
     version: ~> 0.24

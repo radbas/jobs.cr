@@ -1,4 +1,4 @@
-# jobs.cr
+# Jobs.cr
 
 [![CI](https://github.com/radbas/jobs.cr/actions/workflows/ci.yml/badge.svg)](https://github.com/radbas/jobs.cr/actions/workflows/ci.yml)
 
@@ -135,6 +135,14 @@ crystal tool format --check
 bin/ameba
 ```
 
-## License
+## Contributing
 
-MIT
+1. Fork it (<https://github.com/radbas/jobs.cr/fork>)
+2. Create your feature branch (`git checkout -b my-new-feature`)
+3. Commit your changes (`git commit -am 'Add some feature'`)
+4. Push to the branch (`git push origin my-new-feature`)
+5. Create a new Pull Request
+
+## Contributors
+
+- [Johannes Rabausch](https://github.com/jrabausch) - creator and maintainer
