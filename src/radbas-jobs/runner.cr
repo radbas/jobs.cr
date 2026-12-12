@@ -116,6 +116,23 @@ class Radbas::Jobs::Runner
     @log.info { "the job runner started with #{@workers} workers for #{kinds.join(", ")}" }
   end
 
+  # Runs the due jobs of the handled kinds one after another in the calling fiber, until none is
+  # due or *limit* ran, and returns how many ran. For specs, and for a process that only works off
+  # what is due and exits, e.g. from cron. Not while the runner is started.
+  #
+  # *limit* bounds a job that snoozes without delay, which would be due again at once. A database
+  # error while claiming is raised.
+  def drain(limit : Int32 = 100) : Int32
+    raise ArgumentError.new("the runner was started already") if @started
+    kinds = self.kinds
+    ran = 0
+    while ran < limit && (job = claim(kinds, @clock.call))
+      run(job)
+      ran += 1
+    end
+    ran
+  end
+
   # Wakes the runner to look for a due job now.
   def notify : Nil
     select

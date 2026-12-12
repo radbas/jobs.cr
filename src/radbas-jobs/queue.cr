@@ -29,10 +29,10 @@ class Radbas::Jobs::Queue
     insert(connection, kind, payload.to_json, now, run_at, priority, max_attempts, key, unique)
   end
 
-  # Adds a typed job, see `Payload`. Its type sets the kind and the defaults.
+  # Adds a typed job, see `Payload`. Its type sets the kind and the defaults, the key included.
   def enqueue(connection : DB::Connection, payload : Payload, now : Time = Time.utc, run_at : Time = now,
               priority : Int32 = payload.class.job_priority, max_attempts : Int32 = payload.class.job_max_attempts,
-              key : String? = nil, unique : Unique = Unique::UntilPruned) : Int64?
+              key : String? = payload.job_key, unique : Unique = payload.class.job_unique) : Int64?
     insert(connection, payload.class.job_kind, payload.to_json, now, run_at, priority, max_attempts, key, unique)
   end
 

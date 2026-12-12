@@ -2,6 +2,8 @@
 #
 # Its kind is the type's name, unless the type defines `self.job_kind`. `self.job_priority` and
 # `self.job_max_attempts` set the defaults of `Queue#enqueue` and `Scheduler#every` for it.
+# `#job_key` and `self.job_unique` set the key `Queue#enqueue` gives the job by default, e.g. for
+# one pending job per user; the scheduler keys its jobs by time instead.
 #
 # ```
 # struct SendMail
@@ -36,6 +38,17 @@ module Radbas::Jobs::Payload
     def job_max_attempts : Int32
       5
     end
+
+    # How long the key of `#job_key` keeps other jobs out.
+    def job_unique : Unique
+      Unique::UntilPruned
+    end
+  end
+
+  # The key of this job, `nil` for none. Its type may override it, e.g. with
+  # `"sync:user:#{user_id}"`.
+  def job_key : String?
+    nil
   end
 
   macro included

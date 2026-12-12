@@ -79,7 +79,29 @@ A job is `queued`, `running` while a worker holds its lease, and ends `succeeded
 
 A type that includes `JSON::Serializable` and `Radbas::Jobs::Payload` is a job of its own kind: `enqueue` stores it as the payload, and `runner.handle(Type) { |payload, job, context| … }` gets it back as that type. A payload that doesn't parse as the type ends the job `dead` at once.
 
-Its kind is the type's name. Define `self.job_kind` to keep the kind stable when you rename the type, and `self.job_priority` or `self.job_max_attempts` to change the defaults for it. `Runner#handle("kind") { |job, context| … }` with `job.payload` as `JSON::Any` works as well.
+Its kind is the type's name. Define `self.job_kind` to keep the kind stable when you rename the type, and `self.job_priority` or `self.job_max_attempts` to change the defaults for it. Define `job_key` to give its jobs a key by default, and `self.job_unique` for how long it holds (see Keys):
+
+```crystal
+struct SyncUser
+  include JSON::Serializable
+  include Radbas::Jobs::Payload
+
+  def self.job_unique : Radbas::Jobs::Unique
+    Radbas::Jobs::Unique::WhileActive
+  end
+
+  getter user_id : Int64
+
+  def initialize(@user_id : Int64)
+  end
+
+  def job_key : String?
+    "sync:user:#{user_id}"
+  end
+end
+```
+
+A `key:` given to `enqueue` replaces it, `key: nil` included. The scheduler keys its jobs by time instead. `Runner#handle("kind") { |job, context| … }` with `job.payload` as `JSON::Any` works as well.
 
 ### Keys
 
@@ -159,7 +181,9 @@ Runner and scheduler call the queue through a `Connector`, with each call in a t
 
 ### Testing
 
-In specs, open `sqlite3::memory:?max_pool_size=1` (each connection to `:memory:` gets a database of its own) and create the schema in it. Assert what your code enqueued with `queue.list`, and test a handler by calling it, or with a runner and a short `poll`.
+In specs, open `sqlite3::memory:?max_pool_size=1` (each connection to `:memory:` gets a database of its own) and create the schema in it. Assert what your code enqueued with `queue.list`, then run it with `runner.drain`: it runs the due jobs one after another in the calling fiber, through the same handlers and `around` blocks, and returns how many ran.
+
+`drain(limit: 100)` also suits a process that only works off what is due and exits, e.g. from cron. It runs at most *limit* jobs, so a job that snoozes without delay can't keep it busy, and can't be called on a started runner.
 
 ### At least once
 

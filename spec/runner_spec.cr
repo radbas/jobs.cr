@@ -331,4 +331,36 @@ describe Jobs::Runner do
       end
     end
   end
+
+  it "drains the due jobs in the calling fiber" do
+    with_db do |db|
+      done = [enqueue(db), enqueue(db)]
+      failed = enqueue(db, kind: "report")
+      future = db.using_connection do |connection|
+        Jobs::Queue.new.enqueue(connection, "mail", payload, run_at: Time.utc + 1.hour) || fail "not added"
+      end
+      other = enqueue(db, kind: "other")
+      runner = runner(db, backoff: Jobs::Backoff.new(1.hour))
+        .handle("mail") { }
+        .handle("report") { raise "boom" }
+      runner.drain.should eq 3
+      done.map { |id| row(db, id).status }.should eq %w[succeeded succeeded]
+      row(db, failed).status.should eq "failed"
+      row(db, future).status.should eq "queued"
+      row(db, other).status.should eq "queued"
+      runner.drain.should eq 0
+    end
+  end
+
+  it "drains at most limit jobs, and not while started" do
+    with_db do |db|
+      id = enqueue(db)
+      runner = runner(db).handle("mail") { raise Jobs::Snooze.new }
+      runner.drain(limit: 5).should eq 5
+      row(db, id).attempts.should eq 0
+      running(runner) do
+        expect_raises(ArgumentError) { runner.drain }
+      end
+    end
+  end
 end

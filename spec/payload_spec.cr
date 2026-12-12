@@ -32,6 +32,25 @@ private struct SendMail
   end
 end
 
+# One pending sync per user.
+private struct SyncUser
+  include JSON::Serializable
+  include Jobs::Payload
+
+  def self.job_unique : Jobs::Unique
+    Jobs::Unique::WhileActive
+  end
+
+  getter user_id : Int64
+
+  def initialize(@user_id : Int64)
+  end
+
+  def job_key : String?
+    "sync:user:#{user_id}"
+  end
+end
+
 private def runner(db) : Jobs::Runner
   Jobs::Runner.new(Jobs::Queue.new, Jobs::DatabaseConnector.new(db), 1, poll: 10.milliseconds)
 end
@@ -61,6 +80,39 @@ describe Jobs::Payload do
         job = queue.claim(connection, NOW, 1.minute, ["mail"]) || fail "not claimed"
         job.payload(SendMail).to.should eq "ada@example.com"
       end
+    end
+  end
+
+  it "enqueues a typed job with its type's key, unless another is given" do
+    with_db do |db|
+      db.using_connection do |connection|
+        queue = Jobs::Queue.new
+        Greet.new("Ada").job_key.should be_nil
+        Greet.job_unique.should eq Jobs::Unique::UntilPruned
+        first = queue.enqueue(connection, SyncUser.new(1), NOW) || fail "not added"
+        info = queue.find(connection, first) || fail "not found"
+        {info.key, info.unique}.should eq({"sync:user:1", Jobs::Unique::WhileActive})
+        queue.enqueue(connection, SyncUser.new(1), NOW).should be_nil
+        queue.enqueue(connection, SyncUser.new(2), NOW).should_not be_nil
+        queue.enqueue(connection, SyncUser.new(1), NOW, key: "other").should_not be_nil
+        queue.enqueue(connection, SyncUser.new(1), NOW, key: nil).should_not be_nil
+
+        job = queue.claim(connection, NOW, 1.minute, [SyncUser.job_kind]) || fail "not claimed"
+        job.id.should eq first
+        queue.succeed(connection, job, NOW).should be_true
+        queue.enqueue(connection, SyncUser.new(1), NOW).should_not be_nil
+      end
+    end
+  end
+
+  it "schedules a typed job by time, not with its type's key" do
+    with_db do |db|
+      scheduler = Jobs::Scheduler.new(Jobs::Queue.new, Jobs::DatabaseConnector.new(db))
+      scheduler.every("sync", Jobs::Interval.new(1.hour), SyncUser.new(1))
+      scheduler.tick("sync", NOW).should_not be_nil
+      scheduler.tick("sync", NOW + 1.hour).should_not be_nil
+      db.query_all("SELECT key FROM jobs ORDER BY id", as: String)
+        .should eq ["schedule:sync:#{NOW.to_unix}", "schedule:sync:#{(NOW + 1.hour).to_unix}"]
     end
   end
 
