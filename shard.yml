@@ -1,0 +1,24 @@
+name: radbas-jobs
+version: 0.1.0
+description: A durable job queue in SQLite, with workers, retries and schedules.
+repository: https://github.com/radbas/jobs.cr
+
+authors:
+  - Johannes Rabausch <mail@jrabausch.de>
+
+dependencies:
+  db:
+    github: crystal-lang/crystal-db
+    version: ~> 0.15
+
+development_dependencies:
+  sqlite3:
+    github: crystal-lang/crystal-sqlite3
+    version: ~> 0.24
+  ameba:
+    github: crystal-ameba/ameba
+    version: ~> 1.7.0
+
+crystal: ">= 1.22.0, < 2.0.0"
+
+license: MIT

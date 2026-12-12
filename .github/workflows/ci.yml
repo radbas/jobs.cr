@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # oldest supported release and latest
+        crystal: [1.22.0, latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: ${{ matrix.crystal }}
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
+      - run: shards install
+      - run: mkdir -p bin && crystal build -o bin/ameba lib/ameba/bin/ameba.cr
+      - run: crystal tool format --check
+        # the formatter's output changes between versions
+        if: matrix.crystal == 'latest'
+      - run: bin/ameba
+      - run: crystal spec
+      - run: crystal docs

@@ -1,0 +1,35 @@
+require "db"
+require "json"
+require "log"
+
+# A durable job queue in SQLite.
+#
+# `Queue` is stateless SQL on a connection it is handed, so a job is enqueued in the caller's
+# transaction, together with the write that causes it. `Runner` claims and runs jobs with worker
+# fibers, and `Scheduler` enqueues jobs on a `Schedule`. Delivery is at least once.
+module Radbas::Jobs
+  VERSION = "0.1.0"
+
+  Log = ::Log.for("radbas.jobs")
+
+  # The stored form of times: RFC 3339 in UTC with milliseconds, so string order is time order.
+  TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%LZ"
+
+  # :nodoc:
+  def self.format_time(time : Time) : String
+    time.to_utc.to_s(TIME_FORMAT)
+  end
+
+  # :nodoc:
+  def self.parse_time(value : String) : Time
+    Time.parse_utc(value, TIME_FORMAT)
+  end
+
+  # :nodoc:
+  def self.check_table(name : String) : String
+    return name if name.matches?(/\A[a-z_][a-z0-9_]*\z/)
+    raise ArgumentError.new("invalid table name #{name.inspect}")
+  end
+end
+
+require "./radbas-jobs/*"

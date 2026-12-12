@@ -1,0 +1,47 @@
+# The DDL of the jobs table and its indexes, for SQLite >= 3.45.
+#
+# A host with migrations of its own copies `.sql` into one of them as written. A later version
+# that changes the table needs a migration of the host's table, too.
+module Radbas::Jobs::Schema
+  extend self
+
+  # The statements that create the table *table*.
+  def statements(table : String = "jobs") : Array(String)
+    Jobs.check_table(table)
+    create_table = <<-SQL
+      CREATE TABLE #{table} (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        payload BLOB NOT NULL CHECK (json_valid(payload, 8)),
+        status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'dead')),
+        priority INTEGER NOT NULL DEFAULT 0,
+        run_at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL CHECK (max_attempts > 0),
+        lease_until TEXT,
+        key TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        finished_at TEXT
+      ) STRICT
+      SQL
+    [
+      create_table,
+      "CREATE INDEX #{table}__due ON #{table} (priority DESC, run_at, id) WHERE status IN ('queued', 'failed')",
+      "CREATE INDEX #{table}__lease ON #{table} (lease_until) WHERE status = 'running'",
+      "CREATE UNIQUE INDEX #{table}__key ON #{table} (key) WHERE key IS NOT NULL",
+      "CREATE INDEX #{table}__finished ON #{table} (finished_at) WHERE finished_at IS NOT NULL",
+    ]
+  end
+
+  # The script that creates the table *table*, one statement per line ending in `;`.
+  def sql(table : String = "jobs") : String
+    statements(table).join { |statement| "#{statement};\n" }
+  end
+
+  # Creates the table *table* on *connection*.
+  def create(connection : DB::Connection, table : String = "jobs") : Nil
+    statements(table).each { |statement| connection.exec(statement) }
+  end
+end
