@@ -6,8 +6,32 @@ module Radbas::Jobs::Handler
   abstract def call(job : Job, context : RunContext) : Nil
 end
 
-# Raised by `RunContext#check!` once the run is cancelled.
+# Raised by `RunContext#check!` once the run is cancelled. The runner records it like a `Snooze`
+# without delay, so a run cancelled by a shutdown doesn't use up an attempt.
 class Radbas::Jobs::Cancelled < Exception
+end
+
+# Raised by a handler to fail the job for good: it ends `dead` at once, without further attempts.
+#
+# ```
+# raise Radbas::Jobs::Discard.new("the user was deleted")
+# ```
+class Radbas::Jobs::Discard < Exception
+end
+
+# Raised by a handler to run the job again after *delay*, without using up an attempt, e.g. while
+# a resource it needs is busy.
+#
+# ```
+# raise Radbas::Jobs::Snooze.new(5.minutes)
+# ```
+class Radbas::Jobs::Snooze < Exception
+  getter delay : Time::Span
+
+  def initialize(@delay : Time::Span = Time::Span.zero, message : String = "snoozed")
+    raise ArgumentError.new("the delay must not be negative") if @delay.negative?
+    super(message)
+  end
 end
 
 # The state of one run of a job.

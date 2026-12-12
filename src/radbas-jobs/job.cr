@@ -5,7 +5,7 @@
 record Radbas::Jobs::Job,
   id : Int64,
   kind : String,
-  payload : JSON::Any,
+  raw_payload : String,
   attempt : Int32,
   max_attempts : Int32,
   run_at : Time,
@@ -13,5 +13,15 @@ record Radbas::Jobs::Job,
   # Whether this attempt is the last one: if it fails, the job is `dead`.
   def last_attempt? : Bool
     attempt >= max_attempts
+  end
+
+  # The payload, parsed.
+  def payload : JSON::Any
+    JSON.parse(raw_payload)
+  end
+
+  # The payload as *type*, e.g. a `Payload`. Raises `JSON::ParseException` if it isn't one.
+  def payload(type : T.class) : T forall T
+    T.from_json(raw_payload)
   end
 end

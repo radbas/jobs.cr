@@ -10,11 +10,11 @@ dependencies:
   db:
     github: crystal-lang/crystal-db
     version: ~> 0.15
-
-development_dependencies:
   sqlite3:
     github: crystal-lang/crystal-sqlite3
     version: ~> 0.24
+
+development_dependencies:
   ameba:
     github: crystal-ameba/ameba
     version: ~> 1.7.0

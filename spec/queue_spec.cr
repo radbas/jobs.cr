@@ -180,3 +180,88 @@ describe Jobs::Backoff do
     spread.uniq.size.should be > 1
   end
 end
+
+describe "Jobs::Queue handler control" do
+  it "discards a job: dead at once, whatever attempts are left" do
+    with_db do |db|
+      id = enqueue(db, max_attempts: 5)
+      job = claim(db) || fail "not claimed"
+      db.using_connection { |connection| queue.discard(connection, job, "gone", NOW).should be_true }
+      dead = row(db, id)
+      dead.status.should eq "dead"
+      dead.last_error.should eq "gone"
+      dead.finished_at.should eq Jobs.format_time(NOW)
+    end
+  end
+
+  it "snoozes a job without using up an attempt, and keeps the fence" do
+    with_db do |db|
+      id = enqueue(db, max_attempts: 1)
+      first = claim(db) || fail "not claimed"
+      db.using_connection { |connection| queue.snooze(connection, first, NOW + 1.hour, NOW).should be_true }
+      snoozed = row(db, id)
+      snoozed.status.should eq "queued"
+      snoozed.run_at.should eq Jobs.format_time(NOW + 1.hour)
+      snoozed.lease_until.should be_nil
+      claim(db, NOW + 59.minutes).should be_nil
+
+      second = claim(db, NOW + 1.hour) || fail "not claimed again"
+      second.attempt.should eq 2
+      second.max_attempts.should eq 2
+      second.last_attempt?.should be_true
+      db.using_connection do |connection|
+        queue.extend(connection, first, NOW + 2.hours).should be_false
+        queue.succeed(connection, first, NOW).should be_false
+        queue.succeed(connection, second, NOW + 1.hour).should be_true
+      end
+    end
+  end
+
+  it "fails with the backoff it is given" do
+    with_db do |db|
+      id = enqueue(db)
+      job = claim(db) || fail "not claimed"
+      db.using_connection do |connection|
+        queue.fail(connection, job, "boom", NOW, Jobs::Backoff.new(1.minute, jitter: 0.0)).should be_true
+      end
+      row(db, id).run_at.should eq Jobs.format_time(NOW + 1.minute)
+    end
+  end
+end
+
+describe "Jobs::Queue keys" do
+  it "keeps a key unique while active, then frees it" do
+    with_db do |db|
+      db.using_connection do |connection|
+        active = Jobs::Unique::WhileActive
+        first = queue.enqueue(connection, "mail", payload, NOW, key: "sync:1", unique: active) || fail "not added"
+        queue.enqueue(connection, "mail", payload, NOW, key: "sync:1", unique: active).should be_nil
+        # another key is separate
+        queue.enqueue(connection, "other", payload, NOW, key: "sync:2", unique: active).should_not be_nil
+
+        job = queue.claim(connection, NOW, LEASE, KINDS) || fail "not claimed"
+        job.id.should eq first
+        queue.enqueue(connection, "mail", payload, NOW, key: "sync:1", unique: active).should be_nil
+        queue.fail(connection, job, "boom", NOW).should be_true
+        queue.enqueue(connection, "mail", payload, NOW, key: "sync:1", unique: active).should be_nil
+
+        again = queue.claim(connection, NOW + 1.minute, LEASE, KINDS) || fail "not claimed again"
+        again.id.should eq first
+        queue.succeed(connection, again, NOW + 1.minute).should be_true
+        queue.enqueue(connection, "mail", payload, NOW, key: "sync:1", unique: active).should_not be_nil
+      end
+    end
+  end
+
+  it "keeps a key unique until pruned by default, also against a key that is unique while active" do
+    with_db do |db|
+      db.using_connection do |connection|
+        queue.enqueue(connection, "mail", payload, NOW, key: "k").should_not be_nil
+        job = queue.claim(connection, NOW, LEASE, KINDS) || fail "not claimed"
+        queue.succeed(connection, job, NOW).should be_true
+        queue.enqueue(connection, "mail", payload, NOW, key: "k").should be_nil
+        queue.enqueue(connection, "mail", payload, NOW, key: "k", unique: Jobs::Unique::WhileActive).should be_nil
+      end
+    end
+  end
+end

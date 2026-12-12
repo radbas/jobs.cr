@@ -144,6 +144,64 @@ describe Jobs::Runner do
     end
   end
 
+  it "ends a discarded job dead at once" do
+    with_db do |db|
+      id = enqueue(db, max_attempts: 5)
+      running(runner(db).handle("mail") { raise Jobs::Discard.new("gone") }) do
+        eventually { row(db, id).status == "dead" }
+      end
+      dead = row(db, id)
+      dead.attempts.should eq 1
+      dead.last_error.should eq "gone (Radbas::Jobs::Discard)"
+    end
+  end
+
+  it "puts a snoozed job back without using up an attempt" do
+    with_db do |db|
+      id = enqueue(db, max_attempts: 1)
+      before = Time.utc
+      running(runner(db).handle("mail") { raise Jobs::Snooze.new(1.hour) }) do
+        eventually { row(db, id).status == "queued" && row(db, id).attempts == 1 }
+      end
+      snoozed = row(db, id)
+      Jobs.parse_time(snoozed.run_at).should be >= before + 1.hour
+      db.scalar("SELECT max_attempts FROM jobs WHERE id = ?", id).should eq 2
+    end
+  end
+
+  it "fails with the backoff of the kind" do
+    with_db do |db|
+      id = enqueue(db, max_attempts: 2)
+      slow = Jobs::Backoff.new(1.hour)
+      fast = Jobs::Backoff.new(1.millisecond, 1.millisecond)
+      running(runner(db, backoff: slow).handle("mail", fast) { raise "boom" }) do
+        eventually { row(db, id).status == "dead" }
+      end
+      row(db, id).attempts.should eq 2
+    end
+  end
+
+  it "doesn't use up an attempt of a run cancelled by the stop" do
+    with_db do |db|
+      started = Channel(Nil).new(1)
+      id = enqueue(db, max_attempts: 1)
+      runner = runner(db).handle("mail") do |_job, context|
+        started.send(nil)
+        loop do
+          context.check!
+          sleep 10.milliseconds
+        end
+      end
+      runner.start
+      started.receive
+      runner.stop(5.seconds)
+      queued = row(db, id)
+      queued.status.should eq "queued"
+      queued.attempts.should eq 1
+      db.scalar("SELECT max_attempts FROM jobs WHERE id = ?", id).should eq 2
+    end
+  end
+
   it "refuses to start without workers, or twice" do
     with_db do |db|
       expect_raises(ArgumentError) { runner(db, workers: 0).start }

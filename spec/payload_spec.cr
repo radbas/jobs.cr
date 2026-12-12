@@ -1,0 +1,111 @@
+require "./spec_helper"
+
+private struct Greet
+  include JSON::Serializable
+  include Jobs::Payload
+
+  getter name : String
+
+  def initialize(@name : String)
+  end
+end
+
+private struct SendMail
+  include JSON::Serializable
+  include Jobs::Payload
+
+  def self.job_kind : String
+    "mail"
+  end
+
+  def self.job_priority : Int32
+    7
+  end
+
+  def self.job_max_attempts : Int32
+    2
+  end
+
+  getter to : String
+
+  def initialize(@to : String)
+  end
+end
+
+private def runner(db) : Jobs::Runner
+  Jobs::Runner.new(Jobs::Queue.new, Jobs::DatabaseConnector.new(db), 1, poll: 10.milliseconds)
+end
+
+describe Jobs::Payload do
+  it "has the type's name as kind, and defaults the type may override" do
+    Greet.job_kind.should eq "Greet"
+    Greet.job_priority.should eq 0
+    Greet.job_max_attempts.should eq 5
+    SendMail.job_kind.should eq "mail"
+  end
+
+  it "enqueues a typed job with its type's defaults" do
+    with_db do |db|
+      db.using_connection do |connection|
+        queue = Jobs::Queue.new
+        id = queue.enqueue(connection, SendMail.new("ada@example.com"), NOW) || fail "not added"
+        info = queue.find(connection, id) || fail "not found"
+        info.kind.should eq "mail"
+        info.priority.should eq 7
+        info.max_attempts.should eq 2
+        info.payload.should eq JSON.parse(%({"to":"ada@example.com"}))
+
+        other = queue.enqueue(connection, SendMail.new("b"), NOW, priority: 1, max_attempts: 9) || fail "not added"
+        queue.find(connection, other).try { |job| {job.priority, job.max_attempts} }.should eq({1, 9})
+
+        job = queue.claim(connection, NOW, 1.minute, ["mail"]) || fail "not claimed"
+        job.payload(SendMail).to.should eq "ada@example.com"
+      end
+    end
+  end
+
+  it "runs a typed job with its payload" do
+    with_db do |db|
+      seen = Channel({String, Int64}).new(1)
+      id = db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Greet.new("Ada")) } || fail "not added"
+      runner = runner(db).handle(Greet) { |greet, job| seen.send({greet.name, job.id}) }
+      runner.kinds.should eq ["Greet"]
+      runner.start
+      begin
+        seen.receive.should eq({"Ada", id})
+        eventually { row(db, id).status == "succeeded" }
+      ensure
+        runner.stop(5.seconds)
+      end
+    end
+  end
+
+  it "discards a job whose payload isn't of the type" do
+    with_db do |db|
+      id = db.using_connection do |connection|
+        Jobs::Queue.new.enqueue(connection, "Greet", payload({"nom" => JSON::Any.new("Ada")}), max_attempts: 5)
+      end || fail "not added"
+      runner = runner(db).handle(Greet) { fail "ran" }
+      runner.start
+      begin
+        eventually { row(db, id).status == "dead" }
+      ensure
+        runner.stop(5.seconds)
+      end
+      dead = row(db, id)
+      dead.attempts.should eq 1
+      (dead.last_error || "").should start_with "the payload isn't a Greet"
+    end
+  end
+
+  it "is scheduled with its type's defaults" do
+    with_db do |db|
+      scheduler = Jobs::Scheduler.new(Jobs::Queue.new, Jobs::DatabaseConnector.new(db))
+      scheduler.every("mail", Jobs::Interval.new(1.hour), SendMail.new("ops@example.com"))
+      entry = scheduler.entries.first
+      {entry.kind, entry.priority, entry.max_attempts}.should eq({"mail", 7, 2})
+      scheduler.tick("mail", NOW).should_not be_nil
+      db.query_one("SELECT json(payload) FROM jobs", as: String).should eq %({"to":"ops@example.com"})
+    end
+  end
+end

@@ -1,8 +1,10 @@
 require "db"
+require "sqlite3"
 require "json"
 require "log"
 
-# A durable job queue in SQLite.
+# A durable job queue in SQLite. Only SQLite: crystal-db provides the connection API, the SQL is
+# SQLite's.
 #
 # `Queue` is stateless SQL on a connection it is handed, so a job is enqueued in the caller's
 # transaction, together with the write that causes it. `Runner` claims and runs jobs with worker

@@ -13,13 +13,14 @@ module Radbas::Jobs::Schema
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         kind TEXT NOT NULL,
         payload BLOB NOT NULL CHECK (json_valid(payload, 8)),
-        status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'dead')),
+        status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'dead', 'cancelled')),
         priority INTEGER NOT NULL DEFAULT 0,
         run_at TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
         max_attempts INTEGER NOT NULL CHECK (max_attempts > 0),
         lease_until TEXT,
         key TEXT,
+        key_scope TEXT NOT NULL DEFAULT 'pruned' CHECK (key_scope IN ('pruned', 'active')),
         last_error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -30,7 +31,8 @@ module Radbas::Jobs::Schema
       create_table,
       "CREATE INDEX #{table}__due ON #{table} (priority DESC, run_at, id) WHERE status IN ('queued', 'failed')",
       "CREATE INDEX #{table}__lease ON #{table} (lease_until) WHERE status = 'running'",
-      "CREATE UNIQUE INDEX #{table}__key ON #{table} (key) WHERE key IS NOT NULL",
+      "CREATE UNIQUE INDEX #{table}__key ON #{table} (key) " \
+      "WHERE key IS NOT NULL AND (key_scope = 'pruned' OR status IN ('queued', 'failed', 'running'))",
       "CREATE INDEX #{table}__finished ON #{table} (finished_at) WHERE finished_at IS NOT NULL",
     ]
   end

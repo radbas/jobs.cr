@@ -7,29 +7,33 @@
 # A job is `queued`, then `running` while a worker holds its lease, and ends `succeeded` or `dead`.
 # In between it may be `failed`: an attempt failed and a retry is scheduled at `run_at`. A job
 # whose lease expired, e.g. because its worker crashed, is claimed again, or is `dead` if that was
-# its last attempt.
+# its last attempt. A job cancelled before it ran is `cancelled`. See `Status`.
 class Radbas::Jobs::Queue
   getter table : String
   getter backoff : Backoff
+
+  # The columns `read_info` reads.
+  private INFO_COLUMNS = "id, kind, json(payload), status, priority, run_at, attempts, max_attempts, lease_until, " \
+                         "key, key_scope, last_error, created_at, updated_at, finished_at"
 
   def initialize(@table : String = "jobs", @backoff : Backoff = Backoff.new)
     Jobs.check_table(@table)
   end
 
   # Adds a job of *kind* with *payload*, due at *run_at*. Jobs run by *priority*, highest first,
-  # then by `run_at`. Returns its id, or `nil` if a job with *key* exists already; the key is
-  # free again once that job is pruned.
-  def enqueue(connection : DB::Connection, kind : String, payload : JSON::Any, now : Time, run_at : Time = now,
-              priority : Int32 = 0, max_attempts : Int32 = 5, key : String? = nil) : Int64?
-    raise ArgumentError.new("max_attempts must be positive") unless max_attempts > 0
-    stamp = Jobs.format_time(now)
-    args = [kind, payload.to_json, priority, Jobs.format_time(run_at), max_attempts, key, stamp, stamp] of DB::Any
-    connection.query_one? <<-SQL, args: args, as: Int64
-      INSERT INTO #{@table} (kind, payload, status, priority, run_at, max_attempts, key, created_at, updated_at)
-      VALUES (?, jsonb(?), 'queued', ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (key) WHERE key IS NOT NULL DO NOTHING
-      RETURNING id
-      SQL
+  # then by `run_at`. Returns its id, or `nil` if a job with *key* keeps it out: until that job is
+  # pruned, or with `Unique::WhileActive` until it ended.
+  def enqueue(connection : DB::Connection, kind : String, payload : JSON::Any, now : Time = Time.utc,
+              run_at : Time = now, priority : Int32 = 0, max_attempts : Int32 = 5, key : String? = nil,
+              unique : Unique = Unique::UntilPruned) : Int64?
+    insert(connection, kind, payload.to_json, now, run_at, priority, max_attempts, key, unique)
+  end
+
+  # Adds a typed job, see `Payload`. Its type sets the kind and the defaults.
+  def enqueue(connection : DB::Connection, payload : Payload, now : Time = Time.utc, run_at : Time = now,
+              priority : Int32 = payload.class.job_priority, max_attempts : Int32 = payload.class.job_max_attempts,
+              key : String? = nil, unique : Unique = Unique::UntilPruned) : Int64?
+    insert(connection, payload.class.job_kind, payload.to_json, now, run_at, priority, max_attempts, key, unique)
   end
 
   # Claims the next due job of one of *kinds* for *lease*: a `queued` or `failed` job whose
@@ -73,18 +77,32 @@ class Radbas::Jobs::Queue
     fenced(connection, job, "status = 'succeeded', lease_until = NULL, updated_at = ?, finished_at = ?", stamp, stamp)
   end
 
-  # Records that *job* failed with *error*: it runs again after the `backoff`, or is `dead` after
-  # its last attempt. `false` means the lease was lost, see `#extend`.
-  def fail(connection : DB::Connection, job : Job, error : String, now : Time) : Bool
+  # Records that *job* failed with *error*: it runs again after *backoff*, or is `dead` after its
+  # last attempt. `false` means the lease was lost, see `#extend`.
+  def fail(connection : DB::Connection, job : Job, error : String, now : Time, backoff : Backoff = @backoff) : Bool
+    return discard(connection, job, error, now) if job.last_attempt?
+    run_at = Jobs.format_time(now + backoff.delay(job.attempt))
+    fenced(connection, job, "status = 'failed', run_at = ?, lease_until = NULL, last_error = ?, updated_at = ?",
+      run_at, error, Jobs.format_time(now))
+  end
+
+  # Records that *job* failed with *error* for good: it is `dead`, whatever attempts are left.
+  # `false` means the lease was lost, see `#extend`.
+  def discard(connection : DB::Connection, job : Job, error : String, now : Time) : Bool
     stamp = Jobs.format_time(now)
-    if job.last_attempt?
-      fenced(connection, job, "status = 'dead', lease_until = NULL, last_error = ?, updated_at = ?, finished_at = ?",
-        error, stamp, stamp)
-    else
-      run_at = Jobs.format_time(now + @backoff.delay(job.attempt))
-      fenced(connection, job, "status = 'failed', run_at = ?, lease_until = NULL, last_error = ?, updated_at = ?",
-        run_at, error, stamp)
-    end
+    fenced(connection, job, "status = 'dead', lease_until = NULL, last_error = ?, updated_at = ?, finished_at = ?",
+      error, stamp, stamp)
+  end
+
+  # Puts *job* back to run at *run_at* without using up an attempt. `false` means the lease was
+  # lost, see `#extend`.
+  #
+  # The attempt counter only grows, since it fences stale workers out; instead `max_attempts`
+  # grows by one.
+  def snooze(connection : DB::Connection, job : Job, run_at : Time, now : Time) : Bool
+    fenced(connection, job,
+      "status = 'queued', run_at = ?, lease_until = NULL, max_attempts = max_attempts + 1, updated_at = ?",
+      Jobs.format_time(run_at), Jobs.format_time(now))
   end
 
   # When the next job of one of *kinds* is due: the earliest `run_at` of the waiting jobs or
@@ -103,11 +121,86 @@ class Radbas::Jobs::Queue
     due.as?(String).try { |value| Jobs.parse_time(value) }
   end
 
-  # Deletes the jobs that `succeeded` or are `dead` and finished before *finished_before*, which
-  # frees their keys. Returns how many there were.
+  # Deletes the jobs that `succeeded`, are `dead` or `cancelled` and finished before
+  # *finished_before*, which frees their keys. Returns how many there were.
   def prune(connection : DB::Connection, finished_before : Time) : Int64
     connection.exec(<<-SQL, Jobs.format_time(finished_before)).rows_affected
-      DELETE FROM #{@table} WHERE status IN ('succeeded', 'dead') AND finished_at < ?
+      DELETE FROM #{@table} WHERE status IN ('succeeded', 'dead', 'cancelled') AND finished_at < ?
+      SQL
+  end
+
+  # The job *id*, `nil` if there is none.
+  def find(connection : DB::Connection, id : Int64) : JobInfo?
+    connection.query_one? "SELECT #{INFO_COLUMNS} FROM #{@table} WHERE id = ?", id, &->read_info(DB::ResultSet)
+  end
+
+  # Up to *limit* jobs, newest first, with *status* and of *kind* if given. For the next page,
+  # pass the id of the last job as *before_id*.
+  def list(connection : DB::Connection, status : Status? = nil, kind : String? = nil, limit : Int32 = 100,
+           before_id : Int64? = nil) : Array(JobInfo)
+    conditions = [] of String
+    args = [] of DB::Any
+    if status
+      conditions << "status = ?"
+      args << status.sql
+    end
+    if kind
+      conditions << "kind = ?"
+      args << kind
+    end
+    if before_id
+      conditions << "id < ?"
+      args << before_id
+    end
+    where = conditions.empty? ? "" : "WHERE #{conditions.join(" AND ")}"
+    args << limit
+    connection.query_all("SELECT #{INFO_COLUMNS} FROM #{@table} #{where} ORDER BY id DESC LIMIT ?", args: args,
+      &->read_info(DB::ResultSet))
+  end
+
+  # How many jobs there are of each kind and status, those with none left out.
+  def counts(connection : DB::Connection) : Array(Count)
+    connection.query_all <<-SQL do |result_set|
+      SELECT kind, status, count(*) FROM #{@table} GROUP BY kind, status ORDER BY kind, status
+      SQL
+      Count.new(result_set.read(String), Status.from_sql(result_set.read(String)), result_set.read(Int64))
+    end
+  end
+
+  # Runs the job *id* again at *now*: a `dead`, `failed` or `cancelled` job is `queued`, with at
+  # least one attempt left. `false` if there is no such job, or if a job with the same
+  # `Unique::WhileActive` key is active.
+  def retry(connection : DB::Connection, id : Int64, now : Time) : Bool
+    stamp = Jobs.format_time(now)
+    connection.exec(<<-SQL, stamp, stamp, id).rows_affected == 1
+      UPDATE OR IGNORE #{@table}
+      SET status = 'queued', run_at = ?, max_attempts = max(max_attempts, attempts + 1), lease_until = NULL,
+        finished_at = NULL, updated_at = ?
+      WHERE id = ? AND status IN ('dead', 'failed', 'cancelled')
+      SQL
+  end
+
+  # Cancels the job *id* if it is `queued` or `failed`. `false` otherwise: a running job can't be
+  # cancelled from here, its handler decides.
+  def cancel(connection : DB::Connection, id : Int64, now : Time) : Bool
+    stamp = Jobs.format_time(now)
+    connection.exec(<<-SQL, stamp, stamp, id).rows_affected == 1
+      UPDATE #{@table} SET status = 'cancelled', finished_at = ?, updated_at = ?
+      WHERE id = ? AND status IN ('queued', 'failed')
+      SQL
+  end
+
+  private def insert(connection : DB::Connection, kind : String, payload : String, now : Time, run_at : Time,
+                     priority : Int32, max_attempts : Int32, key : String?, unique : Unique) : Int64?
+    raise ArgumentError.new("max_attempts must be positive") unless max_attempts > 0
+    stamp = Jobs.format_time(now)
+    args = [kind, payload, priority, Jobs.format_time(run_at), max_attempts, key, unique.sql, stamp, stamp] of DB::Any
+    # no conflict target: it would have to repeat the key index's condition
+    connection.query_one? <<-SQL, args: args, as: Int64
+      INSERT INTO #{@table} (kind, payload, status, priority, run_at, max_attempts, key, key_scope, created_at, updated_at)
+      VALUES (?, jsonb(?), 'queued', ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT DO NOTHING
+      RETURNING id
       SQL
   end
 
@@ -123,11 +216,31 @@ class Radbas::Jobs::Queue
     Job.new(
       id: result_set.read(Int64),
       kind: result_set.read(String),
-      payload: JSON.parse(result_set.read(String)),
+      raw_payload: result_set.read(String),
       attempt: result_set.read(Int64).to_i32,
       max_attempts: result_set.read(Int64).to_i32,
       run_at: Jobs.parse_time(result_set.read(String)),
       lease_until: Jobs.parse_time(result_set.read(String)),
+    )
+  end
+
+  private def read_info(result_set : DB::ResultSet) : JobInfo
+    JobInfo.new(
+      id: result_set.read(Int64),
+      kind: result_set.read(String),
+      raw_payload: result_set.read(String),
+      status: Status.from_sql(result_set.read(String)),
+      priority: result_set.read(Int64).to_i32,
+      run_at: Jobs.parse_time(result_set.read(String)),
+      attempts: result_set.read(Int64).to_i32,
+      max_attempts: result_set.read(Int64).to_i32,
+      lease_until: result_set.read(String?).try { |value| Jobs.parse_time(value) },
+      key: result_set.read(String?),
+      unique: Unique.from_sql(result_set.read(String)),
+      last_error: result_set.read(String?),
+      created_at: Jobs.parse_time(result_set.read(String)),
+      updated_at: Jobs.parse_time(result_set.read(String)),
+      finished_at: result_set.read(String?).try { |value| Jobs.parse_time(value) },
     )
   end
 end

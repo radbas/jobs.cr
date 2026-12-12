@@ -44,6 +44,12 @@ class Radbas::Jobs::Scheduler
     self
   end
 
+  # Enqueues the typed job *payload* at every time of *schedule*, see `Payload`.
+  def every(name : String, schedule : Schedule, payload : Payload, priority : Int32 = payload.class.job_priority,
+            max_attempts : Int32 = payload.class.job_max_attempts) : self
+    every(name, schedule, payload.class.job_kind, JSON.parse(payload.to_json), priority, max_attempts)
+  end
+
   # Enqueues the job of the entry *name* for the time *at*. Returns its id, or `nil` if it was
   # enqueued already.
   def tick(name : String, at : Time) : Int64?
