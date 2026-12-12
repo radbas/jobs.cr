@@ -1,12 +1,13 @@
 # A claimed job, as a handler gets it.
 #
-# *attempt* counts from 1. It is also the lease token: only the attempt that holds the lease can
-# extend it or record the job's end.
+# *attempt* counts from 1; a snoozed or cancelled run doesn't count. *claim* counts every claim
+# and is the lease token: only the claim that holds the lease can extend it or record the job's end.
 record Radbas::Jobs::Job,
   id : Int64,
   kind : String,
   raw_payload : String,
   attempt : Int32,
+  claim : Int64,
   max_attempts : Int32,
   run_at : Time,
   lease_until : Time do

@@ -1,6 +1,6 @@
 require "wait_group"
 
-# Claims jobs and runs them with *workers* fibers, in an execution context of its own.
+# Claims jobs and runs them with *workers* fibers, by default in an execution context of its own.
 #
 # One dispatcher fiber claims a job only while a worker is free, and hands it over. While nothing
 # is due it reads when the next job will be, and sleeps until then, at most *poll*: an idle runner
@@ -26,6 +26,7 @@ class Radbas::Jobs::Runner
 
   @handlers = {} of String => Handler
   @backoffs = {} of String => Backoff
+  @arounds = [] of Job, RunContext, Proc(Nil) -> Nil
   @running = Set(RunContext).new
   @running_lock = Mutex.new
   @ready : Channel(Nil)
@@ -35,17 +36,22 @@ class Radbas::Jobs::Runner
   @started = false
   @done = WaitGroup.new
 
-  # *clock* is for specs. Starting requires *workers* to be positive.
+  # The jobs run in *context*. Several runners, and the scheduler, may share one. *clock* is for
+  # specs. Starting requires *workers* to be positive.
   def initialize(@queue : Queue, @connector : Connector, @workers : Int32, @lease : Time::Span = 60.seconds,
-                 @poll : Time::Span = 1.second, @log : ::Log = Jobs::Log, @clock : Proc(Time) = -> { Time.utc })
+                 @poll : Time::Span = 1.second, @log : ::Log = Jobs::Log, @clock : Proc(Time) = -> { Time.utc },
+                 @context : Fiber::ExecutionContext? = nil)
     raise ArgumentError.new("the lease must be positive") unless @lease.positive?
     raise ArgumentError.new("the poll interval must be positive") unless @poll.positive?
     # each worker has at most one free slot waiting, so sending never blocks
     @ready = Channel(Nil).new(Math.max(@workers, 1))
   end
 
-  # The execution context the jobs run in, created on first use.
-  getter(context : Fiber::ExecutionContext) { Fiber::ExecutionContext::Parallel.new("jobs", @workers) }
+  # The execution context the jobs run in. Unless one was given, created on first use, with a
+  # thread per worker up to one per CPU: workers are fibers, so I/O-bound jobs don't need more.
+  getter(context : Fiber::ExecutionContext) do
+    Fiber::ExecutionContext::Parallel.new("jobs", Math.max(1, Math.min(@workers, System.cpu_count.to_i)))
+  end
 
   # Runs the jobs of *kind* with *handler*. Jobs of kinds without a handler aren't claimed: they
   # wait for a runner that handles them. A failed job runs again after *backoff*, by default the
@@ -73,6 +79,25 @@ class Radbas::Jobs::Runner
   # ```
   def handle(type : T.class, backoff : Backoff? = nil, &block : T, Job, RunContext ->) : self forall T
     handle(type.job_kind, TypedHandler(T).new(block), backoff)
+  end
+
+  # Wraps every run of every kind in the block, which runs the handler with `call.call`, e.g. to
+  # time jobs or report their errors. The first registered wraps the others.
+  #
+  # The block sees what the handler raises, and what it raises itself counts like that: it may
+  # raise `Snooze` instead of calling the handler, e.g. while a rate limit is reached.
+  #
+  # ```
+  # runner.around do |job, context, call|
+  #   started = Time.instant
+  #   call.call
+  #   Log.info { "job #{job.id} took #{started.elapsed}" }
+  # end
+  # ```
+  def around(&block : Job, RunContext, Proc(Nil) ->) : self
+    raise ArgumentError.new("the runner was started already") if @started
+    @arounds << block
+    self
   end
 
   # The kinds that have a handler.
@@ -189,6 +214,7 @@ class Radbas::Jobs::Runner
     @done.done
   end
 
+  # Logs in the handler carry the job's id, kind and attempt.
   private def run(job : Job) : Nil
     context = RunContext.new
     @running_lock.synchronize do
@@ -198,17 +224,23 @@ class Radbas::Jobs::Runner
     finished = Channel(Nil).new
     spawn(name: "jobs.heartbeat.#{job.id}") { heartbeat(job, context, finished) }
     begin
-      error = execute(job, context)
-      finish(job, context, error)
+      ::Log.with_context(job_id: job.id, job_kind: job.kind, attempt: job.attempt) do
+        error = execute(job, context)
+        finish(job, context, error)
+      end
     ensure
       finished.close
       @running_lock.synchronize { @running.delete(context) }
     end
   end
 
-  # Runs the handler of *job*, returns what it raised.
+  # Runs the handler of *job* inside the `#around` blocks, returns what it raised.
   private def execute(job : Job, context : RunContext) : Exception?
-    @handlers[job.kind].call(job, context)
+    handler = @handlers[job.kind]
+    call = @arounds.reverse.reduce(-> { handler.call(job, context) }) do |inner, wrap|
+      -> { wrap.call(job, context, inner) }
+    end
+    call.call
     nil
   rescue exception : Snooze | Cancelled
     @log.debug { "job #{job.id} (#{job.kind}) stopped early: #{exception.message}" }
@@ -220,19 +252,27 @@ class Radbas::Jobs::Runner
     exception
   end
 
+  # Extends the lease of *job* until *finished* closes. The run is cancelled once the lease is lost,
+  # or has expired since extending it failed: then another worker may claim the job.
   private def heartbeat(job : Job, context : RunContext, finished : Channel(Nil)) : Nil
+    lease_until = job.lease_until
     loop do
       select
       when finished.receive?
         break
       when timeout(@lease / 3)
         kept = true
+        extended = @clock.call + @lease
         begin
-          @connector.transaction { |connection| kept = @queue.extend(connection, job, @clock.call + @lease) }
+          @connector.transaction { |connection| kept = @queue.extend(connection, job, extended) }
         rescue exception
           @log.error(exception: exception) { "could not extend the lease of job #{job.id}" }
-          next
+          next if @clock.call < lease_until
+          @log.warn { "job #{job.id} (#{job.kind}) lost its lease, it expired" }
+          context.cancel
+          break
         end
+        lease_until = extended
         next if kept
         @log.warn { "job #{job.id} (#{job.kind}) lost its lease" }
         context.cancel

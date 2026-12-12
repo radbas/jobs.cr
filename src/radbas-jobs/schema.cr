@@ -17,6 +17,7 @@ module Radbas::Jobs::Schema
         priority INTEGER NOT NULL DEFAULT 0,
         run_at TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
+        claims INTEGER NOT NULL DEFAULT 0,
         max_attempts INTEGER NOT NULL CHECK (max_attempts > 0),
         lease_until TEXT,
         key TEXT,
@@ -29,7 +30,9 @@ module Radbas::Jobs::Schema
       SQL
     [
       create_table,
-      "CREATE INDEX #{table}__due ON #{table} (priority DESC, run_at, id) WHERE status IN ('queued', 'failed')",
+      # covers the claim's filter on kind, so the planner walks it in order even with statistics
+      "CREATE INDEX #{table}__due ON #{table} (priority DESC, run_at, id, kind) WHERE status IN ('queued', 'failed')",
+      "CREATE INDEX #{table}__run_at ON #{table} (run_at) WHERE status IN ('queued', 'failed')",
       "CREATE INDEX #{table}__lease ON #{table} (lease_until) WHERE status = 'running'",
       "CREATE UNIQUE INDEX #{table}__key ON #{table} (key) " \
       "WHERE key IS NOT NULL AND (key_scope = 'pruned' OR status IN ('queued', 'failed', 'running'))",

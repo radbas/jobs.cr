@@ -11,6 +11,35 @@ private def runner(db, workers = 2, lease = 1.minute, poll = 10.milliseconds,
   Jobs::Runner.new(Jobs::Queue.new(backoff: backoff), Jobs::DatabaseConnector.new(db), workers, lease, poll)
 end
 
+# A connector whose transactions fail while *failing* is set.
+private class FlakyConnector
+  include Jobs::Connector
+
+  getter failing = Atomic(Bool).new(false)
+
+  def initialize(@inner : Jobs::DatabaseConnector)
+  end
+
+  def transaction(& : DB::Connection ->) : Nil
+    raise DB::Error.new("the disk is gone") if @failing.get
+    @inner.transaction { |connection| yield connection }
+  end
+
+  def read(& : DB::Connection ->) : Nil
+    @inner.read { |connection| yield connection }
+  end
+end
+
+private struct Greeting
+  include JSON::Serializable
+  include Radbas::Jobs::Payload
+
+  getter name : String
+
+  def initialize(@name : String)
+  end
+end
+
 # Runs *runner* while the block runs.
 private def running(runner : Jobs::Runner, &)
   runner.start
@@ -61,12 +90,10 @@ describe Jobs::Runner do
       running(runner(db, lease: 300.milliseconds).handle("mail", handler)) do
         started.receive
         # another worker took the job over
-        db.exec("UPDATE jobs SET attempts = attempts + 1 WHERE id = ?", id)
+        db.exec("UPDATE jobs SET claims = claims + 1 WHERE id = ?", id)
         cancelled.receive.should be_true
       end
-      taken = row(db, id)
-      taken.status.should eq "running"
-      taken.attempts.should eq 2
+      row(db, id).status.should eq "running"
     end
   end
 
@@ -161,11 +188,12 @@ describe Jobs::Runner do
       id = enqueue(db, max_attempts: 1)
       before = Time.utc
       running(runner(db).handle("mail") { raise Jobs::Snooze.new(1.hour) }) do
-        eventually { row(db, id).status == "queued" && row(db, id).attempts == 1 }
+        eventually { Jobs.parse_time(row(db, id).run_at) >= before + 1.hour }
       end
       snoozed = row(db, id)
-      Jobs.parse_time(snoozed.run_at).should be >= before + 1.hour
-      db.scalar("SELECT max_attempts FROM jobs WHERE id = ?", id).should eq 2
+      snoozed.status.should eq "queued"
+      snoozed.attempts.should eq 0
+      db.scalar("SELECT max_attempts FROM jobs WHERE id = ?", id).should eq 1
     end
   end
 
@@ -197,8 +225,8 @@ describe Jobs::Runner do
       runner.stop(5.seconds)
       queued = row(db, id)
       queued.status.should eq "queued"
-      queued.attempts.should eq 1
-      db.scalar("SELECT max_attempts FROM jobs WHERE id = ?", id).should eq 2
+      queued.attempts.should eq 0
+      db.scalar("SELECT max_attempts FROM jobs WHERE id = ?", id).should eq 1
     end
   end
 
@@ -209,6 +237,97 @@ describe Jobs::Runner do
       running(runner) do
         expect_raises(ArgumentError) { runner.start }
         expect_raises(ArgumentError) { runner.handle("mail") { } }
+        expect_raises(ArgumentError) { runner.around { } }
+      end
+    end
+  end
+
+  it "cancels the run once its lease expired while it couldn't be extended" do
+    with_db do |db|
+      started = Channel(Nil).new(1)
+      cancelled = Channel(Bool).new(1)
+      id = enqueue(db)
+      connector = FlakyConnector.new(Jobs::DatabaseConnector.new(db))
+      runner = Jobs::Runner.new(Jobs::Queue.new, connector, 1, 300.milliseconds, 10.milliseconds)
+      runner.handle("mail") do |_job, context|
+        started.send(nil)
+        deadline = Time.instant + 5.seconds
+        until context.cancelled? || Time.instant > deadline
+          sleep 10.milliseconds
+        end
+        cancelled.send(context.cancelled?)
+      end
+      running(runner) do
+        started.receive
+        connector.failing.set(true)
+        cancelled.receive.should be_true
+      end
+      row(db, id).status.should eq "running"
+    end
+  end
+
+  it "runs every job inside the around blocks, the first outermost" do
+    with_db do |db|
+      calls = Channel(String).new(10)
+      id = db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Greeting.new("Ada")) }
+      runner = runner(db, workers: 1)
+        .around { |job, _context, call| calls.send("outer #{job.kind}"); call.call; calls.send("outer done") }
+        .around { |_job, _context, call| calls.send("inner"); call.call }
+        .handle(Greeting) { |greeting| calls.send("hello #{greeting.name}") }
+      running(runner) do
+        Array.new(4) { calls.receive }.should eq ["outer Greeting", "inner", "hello Ada", "outer done"]
+        eventually { row(db, id || fail "not added").status == "succeeded" }
+      end
+    end
+  end
+
+  it "counts what an around block raises like what the handler raises" do
+    with_db do |db|
+      ran = Atomic(Int32).new(0)
+      snoozed = enqueue(db)
+      failed = enqueue(db, kind: "report", max_attempts: 1)
+      before = Time.utc
+      runner = runner(db)
+        .around { |job, _context, call| job.kind == "mail" ? raise Jobs::Snooze.new(1.hour) : call.call }
+        .around { raise "closed" }
+        .handle("mail") { ran.add(1) }
+        .handle("report") { ran.add(1) }
+      running(runner) do
+        eventually { row(db, failed).status == "dead" && Jobs.parse_time(row(db, snoozed).run_at) >= before + 1.hour }
+      end
+      ran.get.should eq 0
+      row(db, failed).last_error.should eq "closed (Exception)"
+      row(db, snoozed).attempts.should eq 0
+    end
+  end
+
+  it "shares an execution context with other runners" do
+    with_db do |db|
+      shared = Fiber::ExecutionContext::Parallel.new("shared", 2)
+      mail = enqueue(db)
+      report = enqueue(db, kind: "report")
+      connector = Jobs::DatabaseConnector.new(db)
+      mails = Jobs::Runner.new(Jobs::Queue.new, connector, 1, poll: 10.milliseconds, context: shared).handle("mail") { }
+      reports = Jobs::Runner.new(Jobs::Queue.new, connector, 1, poll: 10.milliseconds, context: shared)
+        .handle("report") { }
+      mails.context.should be shared
+      running(mails) do
+        running(reports) do
+          eventually { row(db, mail).status == "succeeded" && row(db, report).status == "succeeded" }
+        end
+      end
+    end
+  end
+
+  it "logs in the handler with the job's id, kind and attempt" do
+    with_db do |db|
+      seen = Channel(Log::Metadata).new(1)
+      id = enqueue(db)
+      running(runner(db).handle("mail") { seen.send(Log.context.metadata) }) do
+        metadata = seen.receive
+        metadata[:job_id].should eq id
+        metadata[:job_kind].should eq "mail"
+        metadata[:attempt].should eq 1
       end
     end
   end

@@ -36,6 +36,31 @@ describe Jobs::Queue do
     end
   end
 
+  it "claims an expired lease and a due job by priority, too" do
+    with_db do |db|
+      expired = enqueue(db, priority: 1)
+      claim(db)
+      queued = enqueue(db, run_at: NOW + LEASE - 1.hour)
+      claim(db, NOW + LEASE).try(&.id).should eq expired
+      urgent = enqueue(db, priority: 2)
+      claim(db, NOW + LEASE * 3).try(&.id).should eq urgent
+      claim(db, NOW + LEASE * 3).try(&.id).should eq expired
+      claim(db, NOW + LEASE * 3).try(&.id).should eq queued
+    end
+  end
+
+  it "uses its indexes to claim and to tell when the next job is due" do
+    with_db do |db|
+      plan = ->(sql : String) do
+        db.query_all("EXPLAIN QUERY PLAN #{sql}", "x", NOW.to_s, as: {Int64, Int64, Int64, String}).map(&.[3]).join("\n")
+      end
+      plan.call("SELECT min(run_at) FROM jobs WHERE status IN ('queued', 'failed') AND kind IN (?) AND ? IS NOT NULL")
+        .should contain "INDEX jobs__run_at"
+      plan.call("SELECT id FROM jobs WHERE status IN ('queued', 'failed') AND kind IN (?) AND run_at <= ? " \
+                "ORDER BY priority DESC, run_at, id LIMIT 1").should contain "COVERING INDEX jobs__due"
+    end
+  end
+
   it "hands out the job with its payload and a lease" do
     with_db do |db|
       id = db.using_connection do |connection|
@@ -206,8 +231,9 @@ describe "Jobs::Queue handler control" do
       claim(db, NOW + 59.minutes).should be_nil
 
       second = claim(db, NOW + 1.hour) || fail "not claimed again"
-      second.attempt.should eq 2
-      second.max_attempts.should eq 2
+      second.attempt.should eq 1
+      second.claim.should eq 2
+      second.max_attempts.should eq 1
       second.last_attempt?.should be_true
       db.using_connection do |connection|
         queue.extend(connection, first, NOW + 2.hours).should be_false

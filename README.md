@@ -71,7 +71,7 @@ runner.stop
 
 - `enqueue(connection, payload, run_at:, priority:, max_attempts:, key:, unique:)` adds a typed job and returns its id. `enqueue(connection, kind, payload, …)` does the same for a kind and a `JSON::Any`.
 - `claim`, `extend`, `succeed`, `fail`, `discard` and `snooze` are what the runner uses. `next_due` tells when the next job is due, with a read only.
-- `prune(connection, finished_before)` deletes the jobs that succeeded, are dead or cancelled. Call it now and then, e.g. from a scheduled job.
+- `prune(connection, finished_before)` deletes the jobs that succeeded, are dead or cancelled. Call it now and then, e.g. from a scheduled job. Keep finished jobs for longer than your longest schedule interval: their keys keep a scheduled time from being enqueued twice.
 
 A job is `queued`, `running` while a worker holds its lease, and ends `succeeded` or `dead`. In between it is `failed` when an attempt failed and a retry is scheduled: after 10 seconds, doubling up to an hour, ±20% (see `Backoff`). After `max_attempts` (default 5) it is `dead`, with the last error kept. A job cancelled before it ran is `cancelled`.
 
@@ -88,25 +88,62 @@ With a `key`, a second job with the same key is not added: `enqueue` returns `ni
 - `Unique::UntilPruned` (the default): until the first job is pruned, also after it ended. Scheduler keys work this way.
 - `Unique::WhileActive`: while the first job is queued, failed or running. Once it ended, the key is free: one pending job per key, e.g. `"sync:user:42"`.
 
+For at most one job per time window, put the window in the key, e.g. `"digest:user:42:#{now.to_unix // 3600}"` for one an hour.
+
 ### Inspecting and managing jobs
 
 - `find(connection, id)` returns a `JobInfo`, and `list(connection, status:, kind:, limit:, before_id:)` the newest jobs, page by page.
 - `counts(connection)` tells how many jobs there are of each kind and status.
-- `retry(connection, id, now)` runs a dead, failed or cancelled job again now, with at least one attempt left. It returns `false` if the job's `WhileActive` key is taken.
-- `cancel(connection, id, now)` cancels a queued or failed job. A running job can't be cancelled: its handler decides.
+- `retry(connection, id)` runs a dead, failed or cancelled job again now, with at least one attempt left. It returns `false` if the job's `WhileActive` key is taken.
+- `cancel(connection, id)` cancels a queued or failed job. A running job can't be cancelled: its handler decides.
 
 `Schema.sql` is the DDL. If you manage your schema with migrations, copy it into one as it is. A later version that changes the table needs another migration.
 
 ### The runner
 
-`Runner` claims jobs with one dispatcher fiber and runs them with *workers* fibers, in an execution context of its own (`Fiber::ExecutionContext::Parallel`).
+`Runner` claims jobs with one dispatcher fiber and runs them with *workers* fibers. By default they run in an execution context of its own (`Fiber::ExecutionContext::Parallel`), with a thread per worker up to one per CPU; pass `context:` to choose it.
 
 - Jobs are claimed only for kinds with a handler. Other kinds wait for a runner that handles them.
 - While idle, the runner reads when the next job is due and sleeps until then, at most `poll` (default 1 second): one read per poll, no writes.
 - Every running job holds a lease (default 60 seconds), extended every third of it. If a worker crashes, its lease expires and the job runs again, or ends `dead` if that was its last attempt.
-- The attempt number fences a run: a worker that lost its lease can't extend it or record the job's end, and its `RunContext` is cancelled. A long handler checks `context.cancelled?`, or calls `context.check!`, which raises.
+- Every claim of a job has its own number, which fences the run: a worker that lost its lease can't extend it or record the job's end, and its `RunContext` is cancelled. A long handler checks `context.cancelled?`, or calls `context.check!`, which raises.
+- A worker that can't extend its lease, e.g. while the database is unavailable, cancels the run once the lease expired.
 - `stop` stops claiming, cancels the running jobs' contexts and waits for them, at most 25 seconds. A run that ends with `Cancelled` doesn't use up an attempt. Jobs still running then run again once their lease expires.
 - `handle(kind, handler, backoff)` sets the backoff for that kind, instead of the queue's.
+- A handler's logs carry the job's `job_id`, `job_kind` and `attempt` in their context.
+
+To limit how many jobs of a kind run at once, run it in a runner of its own. Runners, and the scheduler, can share a context:
+
+```crystal
+context = Fiber::ExecutionContext::Parallel.new("jobs", 4)
+reports = Radbas::Jobs::Runner.new(queue, connector, workers: 1, context: context)
+reports.handle(Report) { |report| render(report) }
+others = Radbas::Jobs::Runner.new(queue, connector, workers: 8, context: context)
+others.handle(SendMail) { |mail| send_mail(mail.to) }
+```
+
+### Around every job
+
+`Runner#around` wraps every run of every kind in a block, which runs the handler with `call.call`, for what concerns all jobs: timing, tracing, error reporting. The first block wraps the others. A block sees what the handler raises, and what it raises itself counts like that:
+
+```crystal
+runner.around do |job, context, call|
+  begin
+    call.call
+  rescue exception : Radbas::Jobs::Snooze | Radbas::Jobs::Cancelled
+    raise exception
+  rescue exception
+    report_error(exception, job.id, final: job.last_attempt? || exception.is_a?(Radbas::Jobs::Discard))
+    raise exception
+  end
+end
+
+# Rate limits and other gates: try again later instead of running the handler.
+runner.around do |job, context, call|
+  raise Radbas::Jobs::Snooze.new(1.second) unless rate_limiter.allow?(job.kind)
+  call.call
+end
+```
 
 ### Giving up and trying later
 
@@ -119,6 +156,10 @@ A handler that raises `Radbas::Jobs::Discard` ends the job `dead` at once, witho
 ### Connecting to your storage
 
 Runner and scheduler call the queue through a `Connector`, with each call in a transaction of its own: `transaction` for writes and `read` for reads. `DatabaseConnector` starts write transactions with `BEGIN IMMEDIATE`, since in WAL mode a deferred transaction that reads and then writes fails with `SQLITE_BUSY`, and it serializes the process's writes with a fiber-aware lock. If your application has its own storage layer and write lock, implement `Connector` on it, so the jobs' writes take the same lock.
+
+### Testing
+
+In specs, open `sqlite3::memory:?max_pool_size=1` (each connection to `:memory:` gets a database of its own) and create the schema in it. Assert what your code enqueued with `queue.list`, and test a handler by calling it, or with a runner and a short `poll`.
 
 ### At least once
 

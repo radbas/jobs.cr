@@ -49,19 +49,29 @@ class Radbas::Jobs::Queue
       SET status = 'dead', lease_until = NULL, last_error = 'lease expired', updated_at = ?, finished_at = ?
       WHERE status = 'running' AND lease_until <= ? AND attempts >= max_attempts AND kind IN (#{in_kinds})
       SQL
-    args = [Jobs.format_time(now + lease), stamp].concat(kinds).push(stamp, stamp)
+    args = [Jobs.format_time(now + lease), stamp, stamp].concat(kinds).push(stamp).concat(kinds)
+    # one candidate of each, so each walks an index instead of sorting every due job
     connection.query_one? <<-SQL, args: args, &->read_job(DB::ResultSet)
       UPDATE #{@table}
-      SET status = 'running', attempts = attempts + 1, lease_until = ?, updated_at = ?,
+      SET status = 'running', attempts = attempts + 1, claims = claims + 1, lease_until = ?, updated_at = ?,
         last_error = CASE WHEN status = 'running' THEN 'lease expired' ELSE last_error END
       WHERE id = (
-        SELECT id FROM #{@table}
-        WHERE kind IN (#{in_kinds})
-          AND ((status IN ('queued', 'failed') AND run_at <= ?) OR (status = 'running' AND lease_until <= ?))
-        ORDER BY priority DESC, run_at, id
-        LIMIT 1
+        SELECT id FROM (
+          SELECT * FROM (
+            SELECT id, priority, run_at FROM #{@table}
+            WHERE status IN ('queued', 'failed') AND run_at <= ? AND kind IN (#{in_kinds})
+            ORDER BY priority DESC, run_at, id LIMIT 1
+          )
+          UNION ALL
+          SELECT * FROM (
+            SELECT id, priority, run_at FROM #{@table}
+            WHERE status = 'running' AND lease_until <= ? AND kind IN (#{in_kinds})
+            ORDER BY priority DESC, run_at, id LIMIT 1
+          )
+        )
+        ORDER BY priority DESC, run_at, id LIMIT 1
       )
-      RETURNING id, kind, json(payload), attempts, max_attempts, run_at, lease_until
+      RETURNING id, kind, json(payload), attempts, claims, max_attempts, run_at, lease_until
       SQL
   end
 
@@ -96,12 +106,8 @@ class Radbas::Jobs::Queue
 
   # Puts *job* back to run at *run_at* without using up an attempt. `false` means the lease was
   # lost, see `#extend`.
-  #
-  # The attempt counter only grows, since it fences stale workers out; instead `max_attempts`
-  # grows by one.
   def snooze(connection : DB::Connection, job : Job, run_at : Time, now : Time) : Bool
-    fenced(connection, job,
-      "status = 'queued', run_at = ?, lease_until = NULL, max_attempts = max_attempts + 1, updated_at = ?",
+    fenced(connection, job, "status = 'queued', run_at = ?, lease_until = NULL, attempts = attempts - 1, updated_at = ?",
       Jobs.format_time(run_at), Jobs.format_time(now))
   end
 
@@ -170,7 +176,7 @@ class Radbas::Jobs::Queue
   # Runs the job *id* again at *now*: a `dead`, `failed` or `cancelled` job is `queued`, with at
   # least one attempt left. `false` if there is no such job, or if a job with the same
   # `Unique::WhileActive` key is active.
-  def retry(connection : DB::Connection, id : Int64, now : Time) : Bool
+  def retry(connection : DB::Connection, id : Int64, now : Time = Time.utc) : Bool
     stamp = Jobs.format_time(now)
     connection.exec(<<-SQL, stamp, stamp, id).rows_affected == 1
       UPDATE OR IGNORE #{@table}
@@ -182,7 +188,7 @@ class Radbas::Jobs::Queue
 
   # Cancels the job *id* if it is `queued` or `failed`. `false` otherwise: a running job can't be
   # cancelled from here, its handler decides.
-  def cancel(connection : DB::Connection, id : Int64, now : Time) : Bool
+  def cancel(connection : DB::Connection, id : Int64, now : Time = Time.utc) : Bool
     stamp = Jobs.format_time(now)
     connection.exec(<<-SQL, stamp, stamp, id).rows_affected == 1
       UPDATE #{@table} SET status = 'cancelled', finished_at = ?, updated_at = ?
@@ -204,11 +210,11 @@ class Radbas::Jobs::Queue
       SQL
   end
 
-  # Updates *job* with *set*, only while this attempt holds the lease.
+  # Updates *job* with *set*, only while this claim holds the lease.
   private def fenced(connection : DB::Connection, job : Job, set : String, *values : String) : Bool
-    args = values.to_a.map(&.as(DB::Any)).push(job.id, job.attempt)
+    args = values.to_a.map(&.as(DB::Any)).push(job.id, job.claim)
     connection.exec(<<-SQL, args: args).rows_affected == 1
-      UPDATE #{@table} SET #{set} WHERE id = ? AND status = 'running' AND attempts = ?
+      UPDATE #{@table} SET #{set} WHERE id = ? AND status = 'running' AND claims = ?
       SQL
   end
 
@@ -218,6 +224,7 @@ class Radbas::Jobs::Queue
       kind: result_set.read(String),
       raw_payload: result_set.read(String),
       attempt: result_set.read(Int64).to_i32,
+      claim: result_set.read(Int64),
       max_attempts: result_set.read(Int64).to_i32,
       run_at: Jobs.parse_time(result_set.read(String)),
       lease_until: Jobs.parse_time(result_set.read(String)),
