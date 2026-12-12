@@ -30,8 +30,10 @@ module Radbas::Jobs::Schema
       SQL
     [
       create_table,
-      # covers the claim's filter on kind, so the planner walks it in order even with statistics
-      "CREATE INDEX #{table}__due ON #{table} (priority DESC, run_at, id, kind) WHERE status IN ('queued', 'failed')",
+      # covers the claim's filters on kind and status, so the planner walks it in order even with
+      # statistics; older SQLite doesn't count a column of the partial WHERE as covered
+      "CREATE INDEX #{table}__due ON #{table} (priority DESC, run_at, id, kind, status) " \
+      "WHERE status IN ('queued', 'failed')",
       "CREATE INDEX #{table}__run_at ON #{table} (run_at) WHERE status IN ('queued', 'failed')",
       "CREATE INDEX #{table}__lease ON #{table} (lease_until) WHERE status = 'running'",
       "CREATE UNIQUE INDEX #{table}__key ON #{table} (key) " \
