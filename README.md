@@ -30,9 +30,8 @@ db.using_connection { |connection| Radbas::Jobs::Schema.create(connection) }
 connector = Radbas::Jobs::DatabaseConnector.new(db)
 queue = Radbas::Jobs::Queue.new
 
-# A job type is its own payload.
+# A job type: its JSON is the payload.
 struct SendMail
-  include JSON::Serializable
   include Radbas::Jobs::Payload
 
   getter to : String
@@ -43,7 +42,7 @@ end
 
 # Run the jobs of each type with a handler; return to succeed, raise to fail.
 runner = Radbas::Jobs::Runner.new(connector, queue, workers: 2)
-runner.handle(SendMail) do |mail, job, context|
+runner.handle(SendMail) do |mail, job|
   send_mail(mail.to)
 end
 runner.start
@@ -57,7 +56,7 @@ runner.notify # look now instead of at the next poll
 
 # Enqueue a job at 17 minutes past every hour. Storing it at every start moves nothing.
 connector.transaction do |connection|
-  queue.schedule(connection, "cleanup", Radbas::Jobs::Interval.new(1.hour, 17.minutes), "cleanup")
+  queue.schedule(connection, "cleanup", Radbas::Jobs::Interval.new(1.hour, 17.minutes), Cleanup.new)
 end
 scheduler = Radbas::Jobs::Scheduler.new(connector, queue)
 scheduler.start
@@ -67,82 +66,97 @@ scheduler.stop
 runner.stop
 ```
 
-### The queue
+There are four parts, each with one job:
 
-`Queue` is stateless SQL on a `DB::Connection` you hand in, and it never starts a transaction itself:
+- A **`Payload`** type defines a job: its data and its settings.
+- **`Queue`** is what your application calls: enqueue, schedule, inspect and manage jobs.
+- **`Runner`** runs jobs.
+- **`Scheduler`** handles time: it enqueues the jobs of schedules and deletes old jobs.
 
-- `enqueue(connection, payload, run_at:, priority:, max_attempts:, key:, unique:)` adds a typed job and returns its id. `enqueue(connection, kind, payload, …)` does the same for a kind and a `JSON::Any`.
-- `claim`, `extend`, `succeed`, `fail`, `discard` and `snooze` are what the runner uses. `next_due` tells when the next job is due, with a read only.
-- `prune(connection, finished_before, limit:)` deletes the jobs that succeeded, are dead or cancelled. Call it now and then, e.g. from a scheduled job. With `limit`, it deletes at most that many, so a large backlog goes in batches that each hold the write lock briefly:
+## Job types
 
-  ```crystal
-  loop do
-    pruned = 0_i64
-    connector.transaction { |connection| pruned = queue.prune(connection, 30.days.ago, limit: 1000) }
-    break if pruned < 1000
-  end
-  ```
-- `schedule`, `unschedule` and the other schedule methods manage the stored schedules, see The scheduler.
+A type that includes `Radbas::Jobs::Payload` is a job type, and is `JSON::Serializable`. It is the one place for a job's settings, each a method you may override:
 
-Its tables are `jobs` and `jobs_schedules`. For others, pass the name to `Queue.new(table: "…")` and `Schema.create(connection, "…")`: the schedules table is the name with `_schedules`.
+| Method | Default | |
+| --- | --- | --- |
+| `self.job_kind` | the type's name | The kind stored with each job. Keep it stable when you rename the type. |
+| `self.job_backoff` | `Backoff.new` | The delay before a failed job runs again: 10 seconds, doubling up to an hour, ±20%. |
+| `job_priority` | `0` | Jobs run by priority, highest first, then by `run_at`. |
+| `job_max_attempts` | `5` | After this many failed attempts, the job is `dead`. |
+| `job_key` | `nil` | At most one active job per key, see Keys. |
 
-A job is `queued`, `running` while a worker holds its lease, and ends `succeeded` or `dead`. In between it is `failed` when an attempt failed and a retry is scheduled: after 10 seconds, doubling up to an hour, ±20% (see `Backoff`). After `max_attempts` (default 5) it is `dead`, with the last error kept. A job cancelled before it ran is `cancelled`.
-
-### Typed jobs
-
-A type that includes `JSON::Serializable` and `Radbas::Jobs::Payload` is a job of its own kind: `enqueue` stores it as the payload, and `runner.handle(Type) { |payload, job, context| … }` gets it back as that type. A payload that doesn't parse as the type ends the job `dead` at once.
-
-Its kind is the type's name. Define `self.job_kind` to keep the kind stable when you rename the type, and `self.job_priority` or `self.job_max_attempts` to change the defaults for it. Define `job_key` to give its jobs a key by default, and `self.job_unique` for how long it holds (see Keys):
+The instance methods may depend on the payload:
 
 ```crystal
-# One pending sync per user.
+# One pending sync per user; syncs of paying users first.
 struct SyncUser
-  include JSON::Serializable
   include Radbas::Jobs::Payload
 
-  getter user_id : Int64
+  def self.job_kind : String
+    "sync_user"
+  end
 
-  def initialize(@user_id : Int64)
+  getter user_id : Int64
+  getter? paying : Bool
+
+  def initialize(@user_id : Int64, @paying : Bool = false)
+  end
+
+  def job_priority : Int32
+    paying? ? 10 : 0
   end
 
   def job_key : String?
-    "sync:user:#{user_id}"
+    "sync_user:#{user_id}"
   end
 end
 ```
 
-A `key:` given to `enqueue` replaces it, `key: nil` included. The scheduler keys its jobs by time instead. `Runner#handle("kind") { |job, context| … }` with `job.payload` as `JSON::Any` works as well.
+## The queue
+
+`Queue` is stateless SQL on a `DB::Connection` you hand in, and it never starts a transaction itself:
+
+- `enqueue(connection, payload, run_at = now)` adds the job and returns its id, or `nil` if its key is taken.
+- `schedule`, `unschedule`, `schedules` and `find_schedule` manage the stored schedules, see The scheduler.
+- `find`, `list`, `counts`, `retry` and `cancel` inspect and manage jobs, see below.
+
+Its tables are `jobs` and `jobs_schedules`. For others, pass the name to `Queue.new("…")` and `Schema.create(connection, "…")`: the schedules table is the name with `_schedules`. `Queue.new(clock: …)` sets the clock of every write, e.g. a fixed one in specs.
+
+A job is `scheduled` until its `run_at` has come, then `queued`, then `running` while a worker holds its lease, and ends `succeeded`, `dead` or `cancelled`. An attempt that failed with attempts left makes it `scheduled` again, after the backoff of its type, with the error kept in `last_error`.
 
 ### Keys
 
-With a `key`, a second job with the same key is not added: `enqueue` returns `nil`. How long the key holds is up to `unique`:
-
-- `Unique::WhileActive` (the default): while the first job is queued, failed or running. Once it ended, the key is free: one pending job per key, e.g. `"sync:user:42"`.
-- `Unique::UntilPruned`: until the first job is pruned, also after it ended: a job that runs once, ever. Scheduler keys work this way.
-
-For at most one job per time window, put the window in the key, e.g. `"digest:user:42:#{now.to_unix // 3600}"` for one an hour.
+With a `job_key`, a job is not added while another job with the same key is active, i.e. `scheduled`, `queued` or `running`: `enqueue` returns `nil`. Once that job ended, the key is free. That gives one pending job per key, e.g. `"sync_user:42"`. For at most one job per time window, put the window in the key, e.g. `"digest:user:42:#{Time.utc.to_unix // 3600}"` for one an hour.
 
 ### Inspecting and managing jobs
 
 - `find(connection, id)` returns a `JobInfo`, and `list(connection, status:, kind:, limit:, before_id:)` the newest jobs, page by page.
 - `counts(connection)` tells how many jobs there are of each kind and status.
-- `retry(connection, id)` runs a dead, failed or cancelled job again now, with at least one attempt left. It returns `false` if the job's `WhileActive` key is taken.
-- `cancel(connection, id)` cancels a queued or failed job. A running job can't be cancelled: its handler decides.
+- `retry(connection, id)` runs a scheduled, dead or cancelled job now, with at least one attempt left. It returns `false` if an active job has its key.
+- `cancel(connection, id)` cancels a job that didn't end. A running job's run is cancelled within a third of its lease, when its worker next extends the lease, from any process.
 
-### The runner
+## The runner
 
 `Runner` claims jobs with one dispatcher fiber and runs them with *workers* fibers, in the execution context that creates the runner. Fibers suit I/O-bound jobs; a CPU-heavy handler holds its thread until it yields, and blocks the other fibers there. For parallelism, pass `context: Fiber::ExecutionContext::Parallel.new("jobs", 4)`.
 
 > [!WARNING]
 > crystal-db's statements on a `DB::Database` itself (`db.exec`, `db.query`, `db.scalar`) aren't safe across threads: with crystal-db 0.15 they crashed under a `Parallel` context. With one, the whole process, handlers *and* the rest of your application, must use explicit connections: `db.using_connection`, or `connector.transaction` and `connector.read`. The runner and the scheduler only use those.
 
-- Jobs are claimed only for kinds with a handler. Other kinds wait for a runner that handles them.
-- While idle, the runner reads when the next job is due and sleeps until then, at most `poll` (default 1 second): one read per poll, no writes.
+A handler gets the payload and the `Job`: its `id`, `kind`, `attempt`, `max_attempts`, `last_attempt?`, and the control of the run. How a run ends:
+
+- The handler returns: the job `succeeded`.
+- It raises `Radbas::Jobs::Discard`: the job is `dead` at once, without the attempts it has left; retrying won't help.
+- It raises `Radbas::Jobs::Snooze.new(5.minutes)`: the job runs again then, without using up an attempt.
+- It raises while the run is cancelled: the job runs again, without using up an attempt.
+- It raises anything else: the job runs again after the backoff of its type, or is `dead` after its last attempt.
+
+A payload that doesn't parse as the type ends the job `dead` at once.
+
+- Jobs are claimed only for kinds with a handler, one per kind. Other kinds wait for a runner that handles them.
+- While idle, the runner reads when the next job is due and sleeps until then, at most `poll` (default 1 second): one read per poll, no writes. `notify` wakes it, after the transaction that enqueued a job committed.
 - Every running job holds a lease (default 60 seconds), extended every third of it. If a worker crashes, its lease expires and the job runs again, or ends `dead` if that was its last attempt.
-- Every claim of a job has its own number, which fences the run: a worker that lost its lease can't extend it or record the job's end, and its `RunContext` is cancelled. A long handler checks `context.cancelled?`, or calls `context.check!`, which raises.
-- A worker that can't extend its lease, e.g. while the database is unavailable, cancels the run once the lease expired.
-- `stop` stops claiming, cancels the running jobs' contexts and waits for them, at most 25 seconds or `stop(timeout: …)`. A run that ends with `Cancelled` doesn't use up an attempt. Jobs still running then run again once their lease expires.
-- `handle(kind, handler, backoff)` sets the backoff for that kind, instead of the queue's.
+- Every claim of a job has its own number, which fences the run: a worker that lost its lease, or whose job was cancelled, can't extend it or record the job's end, and the run is cancelled. A long handler checks `job.cancelled?`, or calls `job.check!`, which raises.
+- `stop` stops claiming, cancels the running jobs and waits for them, at most 25 seconds or `stop(timeout: …)`. Jobs still running then run again once their lease expires.
 - A handler's logs carry the job's `job_id`, `job_kind` and `attempt` in their context.
 
 To limit how many jobs of a kind run at once, run it in a runner of its own. Runners, and the scheduler, can share a context:
@@ -155,12 +169,25 @@ others = Radbas::Jobs::Runner.new(connector, queue, workers: 8, context: context
 others.handle(SendMail) { |mail| send_mail(mail.to) }
 ```
 
+### Completing in your transaction
+
+A handler whose work is writes to the same database can record the job's end in the same transaction with `job.complete(connection)`: both commit together, so the job's effect happens once. If the lease was lost, `complete` raises `Cancelled` and the transaction rolls back.
+
+```crystal
+runner.handle(Archive) do |archive, job|
+  connector.transaction do |connection|
+    connection.exec "UPDATE documents SET archived = 1 WHERE id = ?", archive.document_id
+    job.complete(connection)
+  end
+end
+```
+
 ### Around every job
 
 `Runner#around` wraps every run of every kind in a block, which runs the handler with `call.call`, for what concerns all jobs: timing, tracing, error reporting. The first block wraps the others. A block sees what the handler raises, and what it raises itself counts like that:
 
 ```crystal
-runner.around do |job, context, call|
+runner.around do |job, call|
   begin
     call.call
   rescue exception : Radbas::Jobs::Snooze | Radbas::Jobs::Cancelled
@@ -172,23 +199,24 @@ runner.around do |job, context, call|
 end
 
 # Rate limits and other gates: try again later instead of running the handler.
-runner.around do |job, context, call|
+runner.around do |job, call|
   raise Radbas::Jobs::Snooze.new(1.second) unless rate_limiter.allow?(job.kind)
   call.call
 end
 ```
 
-### Giving up and trying later
+## The scheduler
 
-A handler that raises `Radbas::Jobs::Discard` ends the job `dead` at once, without the attempts it has left: retrying won't help. One that raises `Radbas::Jobs::Snooze.new(5.minutes)` puts it back to run then, without using up an attempt.
+`Scheduler` enqueues the jobs of stored schedules and deletes old jobs. Run one, in at least one process; several are safe.
 
-### The scheduler
+### Schedules
 
-A schedule is a row of `jobs_schedules`: a job template with a `Schedule` and the next time it is due. `Scheduler` enqueues its job at each time, and a `Runner` runs it. Since schedules are data, any process can add, change and delete them while the scheduler runs, in the same transaction as the write they belong to:
+A schedule is a row of `jobs_schedules`: a payload with a `Schedule` and the next time it is due. Since schedules are data, any process can add, change and delete them while the scheduler runs, in the same transaction as the write they belong to:
 
-- `schedule(connection, name, schedule, kind, payload = {}, priority:, max_attempts:, catch_up:)` adds the schedule *name*, or replaces it; `schedule(connection, name, schedule, payload, …)` does the same for a typed job. If the `Schedule` stays the same, so does the next time: storing your schedules at every start moves nothing. A new or changed one is next due at its first time from now.
+- `schedule(connection, name, schedule, payload, catch_up = false)` adds the schedule *name*, or replaces it. If the `Schedule` stays the same, so does the next time: storing your schedules at every start moves nothing. A new or changed one is next due at its first time from now.
 - `unschedule(connection, name)` deletes it. `schedules(connection)` and `find_schedule(connection, name)` return `ScheduleInfo`s, for an admin page.
-- `tick(connection, name, at)` enqueues the schedule's job for a time of your choice and leaves its next time as it is.
+
+A schedule's jobs take the settings of its payload's type, the key included: while the job of an earlier time is still active, a time is skipped, so runs don't overlap. To run a schedule's job now, enqueue its payload.
 
 There are two kinds of `Schedule`:
 
@@ -206,25 +234,37 @@ Radbas::Jobs::Calendar.new(at: [3.hours], days: [1], months: [1, 4, 7, 10])     
 
 Where daylight saving time skips an hour, a `Calendar`'s times in it don't come that day; where it repeats one, they come twice, an hour apart, as two jobs. Pick times outside of the switch, or UTC, if that matters. A location other than UTC needs the time zone database on every host that runs a `Scheduler`.
 
-A schedule is stored as JSONB, e.g. `{"every":3600,"offset":1020,"type":"interval"}` or `{"at":[32400],"weekdays":["monday","friday"],"location":"Europe/Berlin","type":"calendar"}` (times in seconds), which `Schedule.from_json` reads back, so every process reads every schedule the same way. `ScheduleInfo#raw_schedule` is that JSON and `ScheduleInfo#schedule` reads it. For cron or a notation of your own, convert it to an `Interval` or a `Calendar` before you call `schedule`, which refuses a `Schedule` of another type. A scheduler that can't read a stored schedule, e.g. one a newer version stored, or one in a time zone it doesn't have, logs it and leaves the schedule as it is, so one that can read it enqueues it on time; it tries again after `retry` (default 10 seconds).
+A schedule is stored as JSONB, e.g. `{"every":3600,"offset":1020,"type":"interval"}` or `{"at":[32400],"weekdays":["monday","friday"],"location":"Europe/Berlin","type":"calendar"}` (times in seconds), which `Schedule.from_json` reads back, so every process reads every schedule the same way. For cron or a notation of your own, convert it to an `Interval` or a `Calendar` before you call `schedule`, which refuses a `Schedule` of another type.
 
-The scheduler reads when the next schedule is due and sleeps until then, at most `poll` (default 1 second), so it sees new schedules soon. When one is due, it moves the schedule's next time on and enqueues the job, in one transaction of at most 100 schedules, with the key `schedule:<name>:<Unix time>`. The move only succeeds from the time it read, so two processes never enqueue the same time twice, and since the next time is stored, a restart doesn't either, also after the job was pruned.
+The scheduler reads when the next schedule is due and sleeps until then, at most `poll` (default 1 second), so it sees new schedules soon. When one is due, it moves the schedule's next time on and enqueues the job, in one transaction of at most 100 schedules. The move only succeeds from the time it read, so two processes never enqueue the same time twice, and since the next time is stored, a restart doesn't either.
 
 A time missed by more than `grace` (default 1 minute), e.g. while no process ran, is skipped. With `catch_up: true` the schedule enqueues the first missed time instead, once. Either way it goes on with the first time from now.
 
-### Connecting to your storage
+A schedule the scheduler can't enqueue, e.g. one a newer version stored, one in a time zone it doesn't have, or one whose insert fails, is logged and left as it is, without holding up the others; it tries again after `retry` (default 10 seconds).
+
+### Retention
+
+Every `prune_every` (default 5 minutes), the scheduler deletes the jobs that finished longer ago than `retention` keeps them, in short batches:
+
+```crystal
+Radbas::Jobs::Scheduler.new(connector, queue, retention: Radbas::Jobs::Retention.new(succeeded: 1.hour, dead: 30.days))
+```
+
+`Retention.new` keeps `succeeded` and `cancelled` jobs for a day and `dead` ones for 7 days; `nil` for a status keeps those jobs, and `retention: nil` keeps all.
+
+## Connecting to your storage
 
 Runner and scheduler call the queue through a `Connector`, with each call in a transaction of its own: `transaction` for writes and `read` for reads. `DatabaseConnector` starts write transactions with `BEGIN IMMEDIATE`, since in WAL mode a deferred transaction that reads and then writes fails with `SQLITE_BUSY`, and it serializes the process's writes with a fiber-aware lock. If your application has its own storage layer and write lock, implement `Connector` on it, so the jobs' writes take the same lock.
 
-### Testing
+## Testing
 
-In specs, open `sqlite3::memory:?max_pool_size=1` (each connection to `:memory:` gets a database of its own) and create the schema in it. Assert what your code enqueued with `queue.list`, then run it with `runner.drain`: it runs the due jobs one after another in the calling fiber, through the same handlers and `around` blocks, and returns how many ran.
+In specs, open `sqlite3::memory:?max_pool_size=1` (each connection to `:memory:` gets a database of its own) and create the schema in it. Assert what your code enqueued with `queue.list`, then run it with `runner.drain`: it runs the due jobs one after another in the calling fiber, through the same handlers and `around` blocks, and returns how many ran. `scheduler.drain` enqueues the due schedules' jobs and prunes the same way. A queue with a fixed clock, `Queue.new(clock: -> { time })`, makes times predictable.
 
-`drain(limit: 100)` also suits a process that only works off what is due and exits, e.g. from cron. It runs at most *limit* jobs, so a job that snoozes without delay can't keep it busy, and can't be called on a started runner.
+Both drains also suit a process that only works off what is due and exits, e.g. from cron. `runner.drain(limit: 100)` runs at most *limit* jobs, so a job that snoozes without delay can't keep it busy. Neither can be called on a started runner or scheduler.
 
-### At least once
+## At least once
 
-A job runs at least once, not exactly once: a worker can crash after the work and before recording it, or lose its lease while it runs. Make handlers idempotent, so running one twice has the effect of running it once; the job's id and a key of your own help with that.
+A job runs at least once, not exactly once: a worker can crash after the work and before recording it, or lose its lease while it runs. Make handlers idempotent, so running one twice has the effect of running it once; the job's id, a key, or `job.complete` in your transaction help with that.
 
 ## Development
 
