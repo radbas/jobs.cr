@@ -52,7 +52,7 @@ private struct SyncUser
 end
 
 private def runner(db) : Jobs::Runner
-  Jobs::Runner.new(Jobs::Queue.new, Jobs::DatabaseConnector.new(db), 1, poll: 10.milliseconds)
+  Jobs::Runner.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new, 1, poll: 10.milliseconds)
 end
 
 describe Jobs::Payload do
@@ -107,7 +107,7 @@ describe Jobs::Payload do
 
   it "schedules a typed job by time, not with its type's key" do
     with_db do |db|
-      scheduler = Jobs::Scheduler.new(Jobs::Queue.new, Jobs::DatabaseConnector.new(db))
+      scheduler = Jobs::Scheduler.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new)
       scheduler.every("sync", Jobs::Interval.new(1.hour), SyncUser.new(1))
       scheduler.tick("sync", NOW).should_not be_nil
       scheduler.tick("sync", NOW + 1.hour).should_not be_nil
@@ -152,7 +152,7 @@ describe Jobs::Payload do
 
   it "is scheduled with its type's defaults" do
     with_db do |db|
-      scheduler = Jobs::Scheduler.new(Jobs::Queue.new, Jobs::DatabaseConnector.new(db))
+      scheduler = Jobs::Scheduler.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new)
       scheduler.every("mail", Jobs::Interval.new(1.hour), SendMail.new("ops@example.com"))
       entry = scheduler.entries.first
       {entry.kind, entry.priority, entry.max_attempts}.should eq({"mail", 7, 2})

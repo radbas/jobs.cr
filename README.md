@@ -27,8 +27,8 @@ require "radbas-jobs"
 db = DB.open("sqlite3:./data.db?journal_mode=wal&busy_timeout=5000")
 db.using_connection { |connection| Radbas::Jobs::Schema.create(connection) }
 
-queue = Radbas::Jobs::Queue.new
 connector = Radbas::Jobs::DatabaseConnector.new(db)
+queue = Radbas::Jobs::Queue.new
 
 # A job type is its own payload.
 struct SendMail
@@ -42,7 +42,7 @@ struct SendMail
 end
 
 # Run the jobs of each type with a handler; return to succeed, raise to fail.
-runner = Radbas::Jobs::Runner.new(queue, connector, workers: 2)
+runner = Radbas::Jobs::Runner.new(connector, queue, workers: 2)
 runner.handle(SendMail) do |mail, job, context|
   send_mail(mail.to)
 end
@@ -56,7 +56,7 @@ end
 runner.notify # look now instead of at the next poll
 
 # Enqueue a job at 17 minutes past every hour.
-scheduler = Radbas::Jobs::Scheduler.new(queue, connector)
+scheduler = Radbas::Jobs::Scheduler.new(connector, queue)
 scheduler.every("cleanup", Radbas::Jobs::Interval.new(1.hour, 17.minutes), "cleanup")
 scheduler.start(runner.context)
 
@@ -140,9 +140,9 @@ To limit how many jobs of a kind run at once, run it in a runner of its own. Run
 
 ```crystal
 context = Fiber::ExecutionContext::Parallel.new("jobs", 4)
-reports = Radbas::Jobs::Runner.new(queue, connector, workers: 1, context: context)
+reports = Radbas::Jobs::Runner.new(connector, queue, workers: 1, context: context)
 reports.handle(Report) { |report| render(report) }
-others = Radbas::Jobs::Runner.new(queue, connector, workers: 8, context: context)
+others = Radbas::Jobs::Runner.new(connector, queue, workers: 8, context: context)
 others.handle(SendMail) { |mail| send_mail(mail.to) }
 ```
 

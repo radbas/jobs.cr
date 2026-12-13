@@ -1,7 +1,7 @@
 require "./spec_helper"
 
 private def scheduler(db, clock = -> { Time.utc }) : Jobs::Scheduler
-  Jobs::Scheduler.new(Jobs::Queue.new, Jobs::DatabaseConnector.new(db), clock: clock)
+  Jobs::Scheduler.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new, clock: clock)
 end
 
 private def keys(db) : Array(String)

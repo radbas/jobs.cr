@@ -6,7 +6,7 @@
 # now.
 #
 # ```
-# scheduler = Radbas::Jobs::Scheduler.new(queue, connector)
+# scheduler = Radbas::Jobs::Scheduler.new(connector, queue)
 # scheduler.every("cleanup", Radbas::Jobs::Interval.new(1.hour, 17.minutes), "cleanup")
 # scheduler.start
 # # …
@@ -28,7 +28,7 @@ class Radbas::Jobs::Scheduler
   @started = false
 
   # After an error, the scheduler tries again after *retry*. *clock* is for specs.
-  def initialize(@queue : Queue, @connector : Connector, @log : ::Log = Jobs::Log,
+  def initialize(@connector : Connector, @queue : Queue, @log : ::Log = Jobs::Log,
                  @clock : Proc(Time) = -> { Time.utc }, @retry : Time::Span = 10.seconds)
   end
 

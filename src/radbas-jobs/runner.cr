@@ -13,7 +13,7 @@ require "wait_group"
 # error and tries again.
 #
 # ```
-# runner = Radbas::Jobs::Runner.new(queue, connector, workers: 2)
+# runner = Radbas::Jobs::Runner.new(connector, queue, workers: 2)
 # runner.handle("mail", MailHandler.new)
 # runner.start
 # # …
@@ -38,7 +38,7 @@ class Radbas::Jobs::Runner
 
   # The jobs run in *context*. Several runners, and the scheduler, may share one. *clock* is for
   # specs. Starting requires *workers* to be positive.
-  def initialize(@queue : Queue, @connector : Connector, @workers : Int32, @lease : Time::Span = 60.seconds,
+  def initialize(@connector : Connector, @queue : Queue, @workers : Int32, @lease : Time::Span = 60.seconds,
                  @poll : Time::Span = 1.second, @log : ::Log = Jobs::Log, @clock : Proc(Time) = -> { Time.utc },
                  @context : Fiber::ExecutionContext? = nil)
     raise ArgumentError.new("the lease must be positive") unless @lease.positive?

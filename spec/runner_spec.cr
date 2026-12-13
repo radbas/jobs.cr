@@ -8,7 +8,7 @@ end
 
 private def runner(db, workers = 2, lease = 1.minute, poll = 10.milliseconds,
                    backoff = Jobs::Backoff.new(1.millisecond, 1.millisecond)) : Jobs::Runner
-  Jobs::Runner.new(Jobs::Queue.new(backoff: backoff), Jobs::DatabaseConnector.new(db), workers, lease, poll)
+  Jobs::Runner.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new(backoff: backoff), workers, lease, poll)
 end
 
 # A connector whose transactions fail while *failing* is set.
@@ -248,7 +248,7 @@ describe Jobs::Runner do
       cancelled = Channel(Bool).new(1)
       id = enqueue(db)
       connector = FlakyConnector.new(Jobs::DatabaseConnector.new(db))
-      runner = Jobs::Runner.new(Jobs::Queue.new, connector, 1, 300.milliseconds, 10.milliseconds)
+      runner = Jobs::Runner.new(connector, Jobs::Queue.new, 1, 300.milliseconds, 10.milliseconds)
       runner.handle("mail") do |_job, context|
         started.send(nil)
         deadline = Time.instant + 5.seconds
@@ -307,8 +307,8 @@ describe Jobs::Runner do
       mail = enqueue(db)
       report = enqueue(db, kind: "report")
       connector = Jobs::DatabaseConnector.new(db)
-      mails = Jobs::Runner.new(Jobs::Queue.new, connector, 1, poll: 10.milliseconds, context: shared).handle("mail") { }
-      reports = Jobs::Runner.new(Jobs::Queue.new, connector, 1, poll: 10.milliseconds, context: shared)
+      mails = Jobs::Runner.new(connector, Jobs::Queue.new, 1, poll: 10.milliseconds, context: shared).handle("mail") { }
+      reports = Jobs::Runner.new(connector, Jobs::Queue.new, 1, poll: 10.milliseconds, context: shared)
         .handle("report") { }
       mails.context.should be shared
       running(mails) do
