@@ -1,6 +1,6 @@
 require "wait_group"
 
-# Claims jobs and runs them with *workers* fibers, by default in the execution context that
+# Claims jobs and runs them with *workers* fibers in an execution context, by default the one that
 # creates the runner.
 #
 # One dispatcher fiber claims a job only while a worker is free, and hands it over. While nothing
@@ -9,26 +9,39 @@ require "wait_group"
 # enqueued.
 #
 # A job runs outside of any transaction. While it runs, its lease is extended every third of
-# *lease*; when that fails because another worker took the job over, its `RunContext` is
-# cancelled. The runner records the job's end, and a database error never stops it: it logs the
+# *lease*; once that fails, because another worker took the job over or it was cancelled, the run
+# is cancelled. The runner records the job's end, and a database error never stops it: it logs the
 # error and tries again.
 #
+# How a run ends:
+# * the handler returns: the job `succeeded`
+# * it raises `Discard`: the job is `dead`
+# * it raises `Snooze`: the job runs again after its delay, without using up an attempt
+# * it raises while the run is cancelled: the job runs again, without using up an attempt
+# * it raises anything else: the job runs again after its type's backoff, or is `dead` after its
+#   last attempt
+#
 # ```
-# runner = Radbas::Jobs::Runner.new(connector, queue, workers: 2)
-# runner.handle("mail", MailHandler.new)
+# runner = Radbas::Jobs::Runner.new(connector, queue, workers: 4)
+# runner.handle(SendMail) { |mail, job| deliver(mail.to) }
 # runner.start
 # # …
 # runner.stop
 # ```
 class Radbas::Jobs::Runner
+  # What runs the jobs of a kind.
+  private record Registration, run : Proc(Job, Nil), backoff : Backoff
+
   getter workers : Int32
   getter lease : Time::Span
   getter poll : Time::Span
+  # The execution context the jobs run in. Workers are fibers, so I/O-bound jobs share its threads
+  # well; a CPU-bound job holds a thread until it yields, so give those a `Parallel` context.
+  getter context : Fiber::ExecutionContext
 
-  @handlers = {} of String => Handler
-  @backoffs = {} of String => Backoff
-  @arounds = [] of Job, RunContext, Proc(Nil) -> Nil
-  @running = Set(RunContext).new
+  @registrations = {} of String => Registration
+  @arounds = [] of Job, Proc(Nil) -> Nil
+  @running = Set(Job).new
   @running_lock = Mutex.new
   @ready : Channel(Nil)
   @jobs = Channel(Job).new
@@ -37,8 +50,8 @@ class Radbas::Jobs::Runner
   @started = false
   @done = WaitGroup.new
 
-  # The jobs run in *context*, by default the current one. Several runners, and the scheduler, may
-  # share one. *clock* is for specs. Starting requires *workers* to be positive.
+  # Several runners, and the scheduler, may share one *context*. Starting requires *workers* to be
+  # positive; `#drain` needs none.
   def initialize(
     @connector : Connector,
     @queue : Queue,
@@ -46,7 +59,6 @@ class Radbas::Jobs::Runner
     @lease : Time::Span = 60.seconds,
     @poll : Time::Span = 1.second,
     @log : ::Log = Jobs::Log,
-    @clock : Proc(Time) = -> { Time.utc },
     @context : Fiber::ExecutionContext = Fiber::ExecutionContext.current,
   )
     raise ArgumentError.new("the lease must be positive") unless @lease.positive?
@@ -55,52 +67,44 @@ class Radbas::Jobs::Runner
     @ready = Channel(Nil).new(Math.max(@workers, 1))
   end
 
-  # The execution context the jobs run in. Workers are fibers, so I/O-bound jobs share its threads
-  # well; a CPU-bound job holds a thread until it yields, so give those a `Parallel` context.
-  getter context : Fiber::ExecutionContext
-
-  # Runs the jobs of *kind* with *handler*. Jobs of kinds without a handler aren't claimed: they
-  # wait for a runner that handles them. A failed job runs again after *backoff*, by default the
-  # queue's.
-  def handle(kind : String, handler : Handler, backoff : Backoff? = nil) : self
+  # Runs the jobs of *type*, a `Payload`, with the block. Jobs of kinds without a handler aren't
+  # claimed: they wait for a runner that handles them. A payload that isn't a *type* is discarded,
+  # since retrying won't change it.
+  #
+  # ```
+  # runner.handle(SendMail) { |mail, job| deliver(mail.to) }
+  # ```
+  def handle(type : T.class, &block : T, Job ->) : self forall T
     raise ArgumentError.new("the runner was started already") if @started
-    @handlers[kind] = handler
-    if backoff
-      @backoffs[kind] = backoff
-    else
-      @backoffs.delete(kind)
+    kind = type.job_kind
+    raise ArgumentError.new("the kind #{kind} has a handler already") if @registrations.has_key?(kind)
+    run = ->(job : Job) do
+      payload = begin
+        T.from_json(job.raw_payload)
+      rescue exception : JSON::ParseException
+        raise Discard.new("the payload isn't a #{T}: #{exception.message}")
+      end
+      block.call(payload, job)
+      nil
     end
+    @registrations[kind] = Registration.new(run, type.job_backoff)
     self
   end
 
-  # :ditto:
-  def handle(kind : String, backoff : Backoff? = nil, &block : Job, RunContext ->) : self
-    handle(kind, ProcHandler.new(block), backoff)
-  end
-
-  # Runs the typed jobs of *type* with the block, which gets the payload as a *T*, see `Payload`.
-  #
-  # ```
-  # runner.handle(SendMail) { |mail, job, context| send_mail(mail.to) }
-  # ```
-  def handle(type : T.class, backoff : Backoff? = nil, &block : T, Job, RunContext ->) : self forall T
-    handle(type.job_kind, TypedHandler(T).new(block), backoff)
-  end
-
-  # Wraps every run of every kind in the block, which runs the handler with `call.call`, e.g. to
-  # time jobs or report their errors. The first registered wraps the others.
+  # Wraps every run in the block, which runs the handler with `call.call`, e.g. to time jobs or
+  # report their errors. The first registered wraps the others.
   #
   # The block sees what the handler raises, and what it raises itself counts like that: it may
   # raise `Snooze` instead of calling the handler, e.g. while a rate limit is reached.
   #
   # ```
-  # runner.around do |job, context, call|
+  # runner.around do |job, call|
   #   started = Time.instant
   #   call.call
   #   Log.info { "job #{job.id} took #{started.elapsed}" }
   # end
   # ```
-  def around(&block : Job, RunContext, Proc(Nil) ->) : self
+  def around(&block : Job, Proc(Nil) ->) : self
     raise ArgumentError.new("the runner was started already") if @started
     @arounds << block
     self
@@ -108,7 +112,7 @@ class Radbas::Jobs::Runner
 
   # The kinds that have a handler.
   def kinds : Array(String)
-    @handlers.keys
+    @registrations.keys
   end
 
   def start : Nil
@@ -122,9 +126,9 @@ class Radbas::Jobs::Runner
     @log.info { "the job runner started with #{@workers} workers for #{kinds.join(", ")}" }
   end
 
-  # Runs the due jobs of the handled kinds one after another in the calling fiber, until none is
-  # due or *limit* ran, and returns how many ran. For specs, and for a process that only works off
-  # what is due and exits, e.g. from cron. Not while the runner is started.
+  # Runs the due jobs one after another in the calling fiber, until none is due or *limit* ran,
+  # and returns how many ran. For specs, and for a process that only works off what is due and
+  # exits, e.g. from cron. Not while the runner is started.
   #
   # *limit* bounds a job that snoozes without delay, which would be due again at once. A database
   # error while claiming is raised.
@@ -132,14 +136,15 @@ class Radbas::Jobs::Runner
     raise ArgumentError.new("the runner was started already") if @started
     kinds = self.kinds
     ran = 0
-    while ran < limit && (job = claim(kinds, @clock.call))
+    while ran < limit && (job = claim(kinds))
       run(job)
       ran += 1
     end
     ran
   end
 
-  # Wakes the runner to look for a due job now.
+  # Wakes the runner to look for a due job now. Call it after the transaction that enqueued the
+  # job committed.
   def notify : Nil
     select
     when @wake.send(nil)
@@ -153,7 +158,7 @@ class Radbas::Jobs::Runner
   def stop(timeout limit : Time::Span = 25.seconds) : Nil
     return if !@started || @stopping.swap(true)
     @wake.close
-    @running_lock.synchronize { @running.each(&.cancel) }
+    @running_lock.synchronize { @running.each(&.stop) }
     stopped = Channel(Nil).new
     spawn(name: "jobs.stop") do
       @done.wait
@@ -191,10 +196,10 @@ class Radbas::Jobs::Runner
   private def claim_next(kinds : Array(String)) : Job?
     until stopping?
       begin
-        now = @clock.call
+        now = @queue.now
         due = next_due(kinds)
         if due && due <= now
-          job = claim(kinds, now)
+          job = claim(kinds)
           return job if job
           # another process took it
           Fiber.yield
@@ -221,9 +226,9 @@ class Radbas::Jobs::Runner
     due
   end
 
-  private def claim(kinds : Array(String), now : Time) : Job?
+  private def claim(kinds : Array(String)) : Job?
     job : Job? = nil
-    @connector.transaction { |connection| job = @queue.claim(connection, now, @lease, kinds) }
+    @connector.transaction { |connection| job = @queue.claim(connection, kinds, @lease) }
     job
   end
 
@@ -239,45 +244,47 @@ class Radbas::Jobs::Runner
 
   # Logs in the handler carry the job's id, kind and attempt.
   private def run(job : Job) : Nil
-    context = RunContext.new
     @running_lock.synchronize do
-      @running << context
-      context.cancel if stopping?
+      @running << job
+      job.stop if stopping?
     end
+    # claimed while the runner stopped: put it back without running it
+    return finish(job, Cancelled.new("the runner stopped")) if job.cancelled?
     finished = Channel(Nil).new
-    spawn(name: "jobs.heartbeat.#{job.id}") { heartbeat(job, context, finished) }
+    spawn(name: "jobs.heartbeat.#{job.id}") { heartbeat(job, finished) }
     begin
       ::Log.with_context(job_id: job.id, job_kind: job.kind, attempt: job.attempt) do
-        error = execute(job, context)
-        finish(job, context, error)
+        finish(job, execute(job))
       end
     ensure
       finished.close
-      @running_lock.synchronize { @running.delete(context) }
     end
+  ensure
+    @running_lock.synchronize { @running.delete(job) }
   end
 
   # Runs the handler of *job* inside the `#around` blocks, returns what it raised.
-  private def execute(job : Job, context : RunContext) : Exception?
-    handler = @handlers[job.kind]
-    call = @arounds.reverse.reduce(-> { handler.call(job, context) }) do |inner, wrap|
-      -> { wrap.call(job, context, inner) }
+  private def execute(job : Job) : Exception?
+    registration = @registrations[job.kind]
+    call = @arounds.reverse.reduce(-> { registration.run.call(job) }) do |inner, wrap|
+      -> { wrap.call(job, inner) }
     end
     call.call
     nil
-  rescue exception : Snooze | Cancelled
-    @log.debug { "job #{job.id} (#{job.kind}) stopped early: #{exception.message}" }
-    exception
   rescue exception
-    @log.warn(exception: exception) do
-      "job #{job.id} (#{job.kind}) failed on attempt #{job.attempt} of #{job.max_attempts}"
+    if exception.is_a?(Snooze) || job.cancelled?
+      @log.debug { "job #{job.id} (#{job.kind}) stopped early: #{exception.message}" }
+    else
+      @log.warn(exception: exception) do
+        "job #{job.id} (#{job.kind}) failed on attempt #{job.attempt} of #{job.max_attempts}"
+      end
     end
     exception
   end
 
   # Extends the lease of *job* until *finished* closes. The run is cancelled once the lease is lost,
   # or has expired since extending it failed: then another worker may claim the job.
-  private def heartbeat(job : Job, context : RunContext, finished : Channel(Nil)) : Nil
+  private def heartbeat(job : Job, finished : Channel(Nil)) : Nil
     lease_until = job.lease_until
     loop do
       select
@@ -285,58 +292,65 @@ class Radbas::Jobs::Runner
         break
       when timeout(@lease / 3)
         kept = true
-        extended = @clock.call + @lease
+        extended = @queue.now + @lease
         begin
-          @connector.transaction { |connection| kept = @queue.extend(connection, job, extended) }
+          @connector.transaction { |connection| kept = @queue.extend(connection, job, @lease) }
         rescue exception
           @log.error(exception: exception) { "could not extend the lease of job #{job.id}" }
-          next if @clock.call < lease_until
+          next if @queue.now < lease_until
           @log.warn { "job #{job.id} (#{job.kind}) lost its lease, it expired" }
-          context.cancel
+          job.lose
           break
         end
-        lease_until = extended
-        next if kept
-        @log.warn { "job #{job.id} (#{job.kind}) lost its lease" }
-        context.cancel
+        if kept
+          lease_until = extended
+          next
+        end
+        # `Job#complete` ended it
+        break if job.completed?
+        @log.warn { "job #{job.id} (#{job.kind}) lost its lease or was cancelled" }
+        job.lose
         break
       end
     end
   end
 
-  # Records the end of *job*, retrying after database errors until the run is cancelled; then the
-  # lease expires and the job runs again.
-  private def finish(job : Job, context : RunContext, error : Exception?) : Nil
+  # Records the end of *job*, retrying after database errors until the lease is lost; then the job
+  # runs again once the lease expires.
+  private def finish(job : Job, error : Exception?) : Nil
     loop do
       kept = false
       begin
-        now = @clock.call
-        @connector.transaction { |connection| kept = record_end(connection, job, error, now) }
+        @connector.transaction { |connection| kept = record_end(connection, job, error) }
       rescue exception
         @log.error(exception: exception) { "could not record the end of job #{job.id}" }
-        break if context.cancelled?
+        break if job.lost?
         sleep @poll
         next
       end
-      @log.warn { "job #{job.id} (#{job.kind}) lost its lease, its end isn't recorded" } unless kept
+      unless kept || job.completed?
+        @log.warn { "job #{job.id} (#{job.kind}) lost its lease or was cancelled, its end isn't recorded" }
+      end
       break
     end
   end
 
-  # A run cancelled by the stop, or by the lost lease, counts like a snooze: if the lease was lost,
-  # the fence keeps it from being recorded anyway.
-  private def record_end(connection : DB::Connection, job : Job, error : Exception?, now : Time) : Bool
+  # A cancelled run is put back as it was, whatever the handler raised: if the lease was lost, the
+  # fence keeps it from being recorded anyway.
+  private def record_end(connection : DB::Connection, job : Job, error : Exception?) : Bool
     case error
     when nil
-      @queue.succeed(connection, job, now)
-    when Snooze
-      @queue.snooze(connection, job, now + error.delay, now)
-    when Cancelled
-      @queue.snooze(connection, job, now, now)
+      @queue.succeed(connection, job)
     when Discard
-      @queue.discard(connection, job, describe(error), now)
+      @queue.discard(connection, job, describe(error))
+    when Snooze
+      @queue.snooze(connection, job, error.delay)
     else
-      @queue.fail(connection, job, describe(error), now, @backoffs.fetch(job.kind) { @queue.backoff })
+      if job.cancelled?
+        @queue.snooze(connection, job, Time::Span.zero)
+      else
+        @queue.fail(connection, job, describe(error), @registrations[job.kind].backoff.delay(job.attempt))
+      end
     end
   end
 
