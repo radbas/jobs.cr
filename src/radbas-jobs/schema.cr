@@ -1,18 +1,24 @@
 # The DDL of the jobs table, the schedules table `<table>_schedules` and their indexes, for
 # SQLite >= 3.45.
+#
+# The layout is frozen, so a database never needs a migration: no column is added, renamed,
+# dropped or retyped, and no constraint changes. Values that may grow, like the statuses, are
+# checked in Crystal, not in the table. New data of a row goes into its JSONB `meta`. An index is
+# never redefined: a different one gets a new name.
 module Radbas::Jobs::Schema
   extend self
 
-  # The statements that create the table *table* and its schedules table.
+  # The statements that create the table *table* and its schedules table. Tables and indexes that
+  # exist are skipped.
   def statements(table : String = "jobs") : Array(String)
     Jobs.check_table(table)
     schedules = "#{table}_schedules"
     create_table = <<-SQL
-      CREATE TABLE #{table} (
+      CREATE TABLE IF NOT EXISTS #{table} (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         kind TEXT NOT NULL,
         payload BLOB NOT NULL CHECK (json_valid(payload, 8)),
-        status TEXT NOT NULL CHECK (status IN ('scheduled', 'queued', 'running', 'succeeded', 'dead', 'cancelled')),
+        status TEXT NOT NULL,
         priority INTEGER NOT NULL,
         run_at TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
@@ -23,11 +29,12 @@ module Radbas::Jobs::Schema
         last_error TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        finished_at TEXT
+        finished_at TEXT,
+        meta BLOB CHECK (meta IS NULL OR json_valid(meta, 8))
       ) STRICT
       SQL
     create_schedules = <<-SQL
-      CREATE TABLE #{schedules} (
+      CREATE TABLE IF NOT EXISTS #{schedules} (
         name TEXT PRIMARY KEY,
         schedule BLOB NOT NULL CHECK (json_valid(schedule, 8)),
         kind TEXT NOT NULL,
@@ -39,21 +46,22 @@ module Radbas::Jobs::Schema
         next_at TEXT NOT NULL,
         last_at TEXT,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        meta BLOB CHECK (meta IS NULL OR json_valid(meta, 8))
       ) STRICT
       SQL
     [
       create_table,
       # kind first in each: a runner seeks each kind it handles, so a backlog of other kinds costs
       # nothing. Only due jobs are queued, so the first entry of a kind is its next job.
-      "CREATE INDEX #{table}__ready ON #{table} (kind, priority DESC, run_at, id) WHERE status = 'queued'",
-      "CREATE INDEX #{table}__scheduled ON #{table} (kind, run_at) WHERE status = 'scheduled'",
-      "CREATE INDEX #{table}__lease ON #{table} (kind, lease_until) WHERE status = 'running'",
-      "CREATE UNIQUE INDEX #{table}__key ON #{table} (key) " \
+      "CREATE INDEX IF NOT EXISTS #{table}__ready ON #{table} (kind, priority DESC, run_at, id) WHERE status = 'queued'",
+      "CREATE INDEX IF NOT EXISTS #{table}__scheduled ON #{table} (kind, run_at) WHERE status = 'scheduled'",
+      "CREATE INDEX IF NOT EXISTS #{table}__lease ON #{table} (kind, lease_until) WHERE status = 'running'",
+      "CREATE UNIQUE INDEX IF NOT EXISTS #{table}__key ON #{table} (key) " \
       "WHERE key IS NOT NULL AND status IN ('scheduled', 'queued', 'running')",
-      "CREATE INDEX #{table}__finished ON #{table} (status, finished_at) WHERE finished_at IS NOT NULL",
+      "CREATE INDEX IF NOT EXISTS #{table}__finished ON #{table} (status, finished_at) WHERE finished_at IS NOT NULL",
       create_schedules,
-      "CREATE INDEX #{schedules}__next_at ON #{schedules} (next_at)",
+      "CREATE INDEX IF NOT EXISTS #{schedules}__next_at ON #{schedules} (next_at)",
     ]
   end
 
@@ -62,7 +70,8 @@ module Radbas::Jobs::Schema
     statements(table).join { |statement| "#{statement};\n" }
   end
 
-  # Creates the table *table* and its schedules table on *connection*.
+  # Creates the table *table* and its schedules table on *connection*, skipping what exists, so it
+  # can run on every start.
   def create(connection : DB::Connection, table : String = "jobs") : Nil
     statements(table).each { |statement| connection.exec(statement) }
   end

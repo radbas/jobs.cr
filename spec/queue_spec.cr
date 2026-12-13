@@ -22,8 +22,9 @@ end
 
 describe Jobs::Queue do
   it "creates its table from the schema" do
-    Jobs::Schema.sql.should start_with "CREATE TABLE jobs (\n"
-    Jobs::Schema.sql("other_jobs").should contain "CREATE INDEX other_jobs__ready ON other_jobs"
+    Jobs::Schema.sql.should start_with "CREATE TABLE IF NOT EXISTS jobs (\n"
+    Jobs::Schema.sql.should_not contain "CHECK (status"
+    Jobs::Schema.sql("other_jobs").should contain "CREATE INDEX IF NOT EXISTS other_jobs__ready ON other_jobs"
     expect_raises(ArgumentError) { Jobs::Schema.sql("jobs; DROP TABLE x") }
     expect_raises(ArgumentError) { Jobs::Queue.new("Jobs") }
   end
@@ -32,8 +33,10 @@ describe Jobs::Queue do
     with_db do |db|
       sql = "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'jobs%' ORDER BY name"
       db.query_all(sql, as: String).should eq ["jobs", "jobs_schedules"]
+      db.using_connection { |connection| Jobs::Schema.create(connection) }
+      db.query_all(sql, as: String).should eq ["jobs", "jobs_schedules"]
     end
-    Jobs::Schema.sql("other_jobs").should contain "CREATE TABLE other_jobs_schedules (\n"
+    Jobs::Schema.sql("other_jobs").should contain "CREATE TABLE IF NOT EXISTS other_jobs_schedules (\n"
   end
 
   it "enqueues a due job queued, and a later one scheduled" do

@@ -120,7 +120,7 @@ end
 - `schedule`, `unschedule`, `schedules` and `find_schedule` manage the stored schedules, see The scheduler.
 - `find`, `list`, `counts`, `retry` and `cancel` inspect and manage jobs, see below.
 
-Its tables are `jobs` and `jobs_schedules`. For others, pass the name to `Queue.new("…")` and `Schema.create(connection, "…")`: the schedules table is the name with `_schedules`. `Queue.new(clock: …)` sets the clock of every write, e.g. a fixed one in specs.
+Its tables are `jobs` and `jobs_schedules`. `Schema.create` skips the tables and indexes that exist, so it can run on every start. For others, pass the name to `Queue.new("…")` and `Schema.create(connection, "…")`: the schedules table is the name with `_schedules`. `Queue.new(clock: …)` sets the clock of every write, e.g. a fixed one in specs.
 
 A job is `scheduled` until its `run_at` has come, then `queued`, then `running` while a worker holds its lease, and ends `succeeded`, `dead` or `cancelled`. An attempt that failed with attempts left makes it `scheduled` again, after the backoff of its type, with the error kept in `last_error`.
 
