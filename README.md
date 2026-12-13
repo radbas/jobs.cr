@@ -14,7 +14,7 @@ It needs Crystal 1.22 or later and works with SQLite only, 3.45 or later. Its on
    dependencies:
      radbas-jobs:
        github: radbas/jobs.cr
-       version: ~> 0.1
+       version: ~> 0.2
    ```
 
 2. Run `shards install`

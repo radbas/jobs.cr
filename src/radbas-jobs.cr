@@ -12,7 +12,7 @@ require "log"
 # schedules and deletes finished jobs. `Connector` hands them connections. Delivery is at least
 # once.
 module Radbas::Jobs
-  VERSION = "0.1.0"
+  VERSION = "0.2.0"
 
   Log = ::Log.for("radbas.jobs")
 
