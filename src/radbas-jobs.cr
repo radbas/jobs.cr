@@ -17,6 +17,8 @@ module Radbas::Jobs
   Log = ::Log.for("radbas.jobs")
 
   # The stored form of times: RFC 3339 in UTC with milliseconds, so string order is time order.
+  # Part of the frozen table layout, see `Schema`: changing it, even its precision, breaks the
+  # order of stored times.
   TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.%LZ"
 
   # :nodoc:

@@ -1,10 +1,18 @@
 # The DDL of the jobs table, the schedules table `<table>_schedules` and their indexes, for
 # SQLite >= 3.45.
 #
-# The layout is frozen, so a database never needs a migration: no column is added, renamed,
-# dropped or retyped, and no constraint changes. Values that may grow, like the statuses, are
-# checked in Crystal, not in the table. New data of a row goes into its JSONB `meta`. An index is
-# never redefined: a different one gets a new name.
+# The layout is frozen, so a database never needs a migration:
+#
+# - No column is added, renamed, dropped or retyped, and no constraint changes. Values that may
+#   grow, like the statuses or the catch-up policy, are checked in Crystal, not in the table.
+# - New data of a row goes into its JSONB `meta`. A query on a `meta` field gets an index on the
+#   expression, and spells it exactly like the index, e.g. `meta ->> '$.tenant'`.
+# - An index is never redefined: a different one gets a new name. A new status comes with the
+#   partial indexes its queries need, in the same release.
+# - A job is active exactly while `finished_at` is NULL: every end sets it, every retry clears it.
+#   The key index relies on that, not on the statuses, so a new active status holds its key.
+# - Times are stored as `TIME_FORMAT`, compared as strings.
+# - Payloads and schedules are JSON; other data, e.g. ciphertext, is wrapped in a JSON string.
 module Radbas::Jobs::Schema
   extend self
 
@@ -42,7 +50,7 @@ module Radbas::Jobs::Schema
         priority INTEGER NOT NULL,
         max_attempts INTEGER NOT NULL CHECK (max_attempts > 0),
         key TEXT,
-        catch_up INTEGER NOT NULL CHECK (catch_up IN (0, 1)),
+        catch_up INTEGER NOT NULL,
         next_at TEXT NOT NULL,
         last_at TEXT,
         created_at TEXT NOT NULL,
@@ -58,7 +66,7 @@ module Radbas::Jobs::Schema
       "CREATE INDEX IF NOT EXISTS #{table}__scheduled ON #{table} (kind, run_at) WHERE status = 'scheduled'",
       "CREATE INDEX IF NOT EXISTS #{table}__lease ON #{table} (kind, lease_until) WHERE status = 'running'",
       "CREATE UNIQUE INDEX IF NOT EXISTS #{table}__key ON #{table} (key) " \
-      "WHERE key IS NOT NULL AND status IN ('scheduled', 'queued', 'running')",
+      "WHERE key IS NOT NULL AND finished_at IS NULL",
       "CREATE INDEX IF NOT EXISTS #{table}__finished ON #{table} (status, finished_at) WHERE finished_at IS NOT NULL",
       create_schedules,
       "CREATE INDEX IF NOT EXISTS #{schedules}__next_at ON #{schedules} (next_at)",
