@@ -4,7 +4,7 @@
 
 A durable job queue for Crystal in SQLite, with workers, retries and schedules. No Redis or other queue service: the jobs live in a table of your database, and a job is enqueued in your own transaction, together with the write that causes it.
 
-It works with SQLite only, 3.45 or later, through [crystal-sqlite3](https://github.com/crystal-lang/crystal-sqlite3), which it depends on. It uses [crystal-db](https://github.com/crystal-lang/crystal-db) for its connection API, but its SQL is SQLite's: other adapters aren't supported.
+It needs Crystal 1.22 or later and works with SQLite only, 3.45 or later. Its only dependency is [crystal-sqlite3](https://github.com/crystal-lang/crystal-sqlite3), and it takes the [crystal-db](https://github.com/crystal-lang/crystal-db) types that come with it (`DB::Database`, `DB::Connection`). Its SQL is SQLite's: other adapters aren't supported.
 
 ## Installation
 
@@ -73,6 +73,8 @@ runner.stop
 - `claim`, `extend`, `succeed`, `fail`, `discard` and `snooze` are what the runner uses. `next_due` tells when the next job is due, with a read only.
 - `prune(connection, finished_before)` deletes the jobs that succeeded, are dead or cancelled. Call it now and then, e.g. from a scheduled job. Keep finished jobs for longer than your longest schedule interval: their keys keep a scheduled time from being enqueued twice.
 
+Its table is `jobs`. For another, pass the name to `Queue.new(table: "…")` and `Schema.create(connection, "…")`.
+
 A job is `queued`, `running` while a worker holds its lease, and ends `succeeded` or `dead`. In between it is `failed` when an attempt failed and a retry is scheduled: after 10 seconds, doubling up to an hour, ±20% (see `Backoff`). After `max_attempts` (default 5) it is `dead`, with the last error kept. A job cancelled before it ran is `cancelled`.
 
 ### Typed jobs
@@ -130,7 +132,7 @@ For at most one job per time window, put the window in the key, e.g. `"digest:us
 - Every running job holds a lease (default 60 seconds), extended every third of it. If a worker crashes, its lease expires and the job runs again, or ends `dead` if that was its last attempt.
 - Every claim of a job has its own number, which fences the run: a worker that lost its lease can't extend it or record the job's end, and its `RunContext` is cancelled. A long handler checks `context.cancelled?`, or calls `context.check!`, which raises.
 - A worker that can't extend its lease, e.g. while the database is unavailable, cancels the run once the lease expired.
-- `stop` stops claiming, cancels the running jobs' contexts and waits for them, at most 25 seconds. A run that ends with `Cancelled` doesn't use up an attempt. Jobs still running then run again once their lease expires.
+- `stop` stops claiming, cancels the running jobs' contexts and waits for them, at most 25 seconds or `stop(timeout: …)`. A run that ends with `Cancelled` doesn't use up an attempt. Jobs still running then run again once their lease expires.
 - `handle(kind, handler, backoff)` sets the backoff for that kind, instead of the queue's.
 - A handler's logs carry the job's `job_id`, `job_kind` and `attempt` in their context.
 
@@ -173,7 +175,7 @@ A handler that raises `Radbas::Jobs::Discard` ends the job `dead` at once, witho
 
 ### The scheduler
 
-`Scheduler#every(name, schedule, kind, payload)` enqueues a job at every time of a `Schedule`, and `every(name, schedule, payload)` a typed one. `Interval.new(every, offset)` is aligned to the Unix epoch in UTC, so all processes and restarts agree on its times. Each job gets the key `schedule:<name>:<Unix time>`, so a time is never enqueued twice, even by two processes. Times missed while no scheduler ran are skipped. Your own `Schedule` only needs `next(after : Time) : Time`.
+`Scheduler#every(name, schedule, kind, payload)` enqueues a job at every time of a `Schedule`, and `every(name, schedule, payload)` a typed one. `Interval.new(every, offset)` is aligned to the Unix epoch in UTC, so all processes and restarts agree on its times. Each job gets the key `schedule:<name>:<Unix time>`, so a time is never enqueued twice, even by two processes. Times missed while no scheduler ran are skipped; `tick(name, at)` enqueues an entry's job for a time of your choice, e.g. to catch up on one. Your own `Schedule` only needs `next(after : Time) : Time`.
 
 ### Connecting to your storage
 
@@ -191,6 +193,8 @@ A job runs at least once, not exactly once: a worker can crash after the work an
 
 ## Development
 
+The specs need the SQLite library, 3.45 or later (e.g. `libsqlite3-dev` on Debian and Ubuntu).
+
 ```sh
 shards install
 mkdir -p bin && crystal build -o bin/ameba lib/ameba/bin/ameba.cr
@@ -198,6 +202,7 @@ mkdir -p bin && crystal build -o bin/ameba lib/ameba/bin/ameba.cr
 crystal spec
 crystal tool format --check
 bin/ameba
+crystal docs
 ```
 
 ## Contributing
