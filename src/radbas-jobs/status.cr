@@ -24,10 +24,11 @@ end
 
 # How long the key of a job keeps another job with the same key out, see `Queue#enqueue`.
 enum Radbas::Jobs::Unique
-  # Until the job is pruned, even after it ended. `Scheduler` keys work this way.
+  # Until the job is pruned, even after it ended: a job that runs once, ever. `Scheduler` keys work
+  # this way.
   UntilPruned
-  # While the job is queued, failed or running. Once it succeeded, is dead or cancelled, a job
-  # with the same key can be enqueued again: one pending job per key.
+  # While the job is queued, failed or running, the default. Once it succeeded, is dead or
+  # cancelled, a job with the same key can be enqueued again: one pending job per key.
   WhileActive
 
   # The stored form.

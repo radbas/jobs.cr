@@ -29,8 +29,8 @@ class Radbas::Jobs::Queue
   end
 
   # Adds a job of *kind* with *payload*, due at *run_at*. Jobs run by *priority*, highest first,
-  # then by `run_at`. Returns its id, or `nil` if a job with *key* keeps it out: until that job is
-  # pruned, or with `Unique::WhileActive` until it ended.
+  # then by `run_at`. Returns its id, or `nil` if a job with *key* keeps it out: while that job is
+  # active, or with `Unique::UntilPruned` until it is pruned.
   def enqueue(
     connection : DB::Connection,
     kind : String,
@@ -40,7 +40,7 @@ class Radbas::Jobs::Queue
     priority : Int32 = 0,
     max_attempts : Int32 = 5,
     key : String? = nil,
-    unique : Unique = Unique::UntilPruned,
+    unique : Unique = Unique::WhileActive,
   ) : Int64?
     insert(connection, kind, payload.to_json, now, run_at, priority, max_attempts, key, unique)
   end
@@ -66,39 +66,12 @@ class Radbas::Jobs::Queue
   def claim(connection : DB::Connection, now : Time, lease : Time::Span, kinds : Array(String)) : Job?
     return if kinds.empty?
     stamp = Jobs.format_time(now)
-    in_kinds = Array.new(kinds.size, "?").join(", ")
-    expire_sql = <<-SQL
-      UPDATE #{@table}
-      SET status = 'dead', lease_until = NULL, last_error = 'lease expired', updated_at = ?, finished_at = ?
-      WHERE status = 'running' AND lease_until <= ? AND attempts >= max_attempts AND kind IN (#{in_kinds})
-      SQL
-    connection.exec(expire_sql, args: [stamp, stamp, stamp].concat(kinds))
-
-    # one candidate of each, so each walks an index instead of sorting every due job
-    claim_sql = <<-SQL
-      UPDATE #{@table}
-      SET status = 'running', attempts = attempts + 1, claims = claims + 1, lease_until = ?, updated_at = ?,
-        last_error = CASE WHEN status = 'running' THEN 'lease expired' ELSE last_error END
-      WHERE id = (
-        SELECT id FROM (
-          SELECT * FROM (
-            SELECT id, priority, run_at FROM #{@table}
-            WHERE status IN ('queued', 'failed') AND run_at <= ? AND kind IN (#{in_kinds})
-            ORDER BY priority DESC, run_at, id LIMIT 1
-          )
-          UNION ALL
-          SELECT * FROM (
-            SELECT id, priority, run_at FROM #{@table}
-            WHERE status = 'running' AND lease_until <= ? AND kind IN (#{in_kinds})
-            ORDER BY priority DESC, run_at, id LIMIT 1
-          )
-        )
-        ORDER BY priority DESC, run_at, id LIMIT 1
-      )
-      RETURNING id, kind, json(payload), attempts, claims, max_attempts, run_at, lease_until
-      SQL
-    args = [Jobs.format_time(now + lease), stamp, stamp].concat(kinds).push(stamp).concat(kinds)
-    connection.query_one?(claim_sql, args: args, &->read_job(DB::ResultSet))
+    json_kinds = kinds.to_json
+    sql = expire_sql
+    connection.exec(sql, stamp, stamp, stamp, json_kinds)
+    sql = claim_sql
+    args = [Jobs.format_time(now + lease), stamp, json_kinds, stamp, json_kinds, stamp]
+    connection.query_one?(sql, args: args, &->read_job(DB::ResultSet))
   end
 
   # Extends the lease of *job* to *lease_until*. `false` means the lease was lost: another worker
@@ -159,23 +132,27 @@ class Radbas::Jobs::Queue
   # poll without a write transaction.
   def next_due(connection : DB::Connection, kinds : Array(String)) : Time?
     return if kinds.empty?
-    in_kinds = Array.new(kinds.size, "?").join(", ")
-    sql = <<-SQL
-      SELECT min(due) FROM (
-        SELECT min(run_at) AS due FROM #{@table} WHERE status IN ('queued', 'failed') AND kind IN (#{in_kinds})
-        UNION ALL
-        SELECT min(lease_until) FROM #{@table} WHERE status = 'running' AND kind IN (#{in_kinds})
-      )
-      SQL
-    due = connection.scalar(sql, args: kinds + kinds)
+    json_kinds = kinds.to_json
+    sql = next_due_sql
+    due = connection.scalar(sql, json_kinds, json_kinds)
     due.as?(String).try { |value| Jobs.parse_time(value) }
   end
 
   # Deletes the jobs that `succeeded`, are `dead` or `cancelled` and finished before
   # *finished_before*, which frees their keys. Returns how many there were.
-  def prune(connection : DB::Connection, finished_before : Time) : Int64
-    sql = "DELETE FROM #{@table} WHERE status IN ('succeeded', 'dead', 'cancelled') AND finished_at < ?"
-    connection.exec(sql, Jobs.format_time(finished_before)).rows_affected
+  #
+  # With *limit*, deletes at most that many, so a large backlog can be pruned in batches of short
+  # transactions instead of one that holds the write lock throughout.
+  def prune(connection : DB::Connection, finished_before : Time, limit : Int32? = nil) : Int64
+    finished = "status IN ('succeeded', 'dead', 'cancelled') AND finished_at < ?"
+    stamp = Jobs.format_time(finished_before)
+    unless limit
+      sql = "DELETE FROM #{@table} WHERE #{finished}"
+      return connection.exec(sql, stamp).rows_affected
+    end
+    raise ArgumentError.new("the limit must be positive") unless limit > 0
+    sql = "DELETE FROM #{@table} WHERE id IN (SELECT id FROM #{@table} WHERE #{finished} LIMIT ?)"
+    connection.exec(sql, stamp, limit).rows_affected
   end
 
   # The job *id*, `nil` if there is none.
@@ -310,16 +287,33 @@ class Radbas::Jobs::Queue
     connection.query_all(sql, &->read_schedule(DB::ResultSet))
   end
 
-  # When the next schedule is due, `nil` if there are none. Only reads.
-  def next_tick(connection : DB::Connection) : Time?
-    due = connection.scalar("SELECT min(next_at) FROM #{@schedules}")
-    due.as?(String).try { |value| Jobs.parse_time(value) }
+  # When the next schedule is due, `nil` if there are none. Leaves out the schedules named in
+  # *except*. Only reads.
+  def next_tick(connection : DB::Connection, except : Array(String) = [] of String) : Time?
+    # walks the index of next_at up to the first schedule not left out; an empty *except* still
+    # binds, so it is one statement
+    sql = <<-SQL
+      SELECT next_at FROM #{@schedules}
+      WHERE name NOT IN (SELECT value FROM json_each(?))
+      ORDER BY next_at LIMIT 1
+      SQL
+    connection.query_one?(sql, except.to_json, as: String).try { |value| Jobs.parse_time(value) }
   end
 
-  # The schedules whose next time has come by *now*, the earliest first.
-  def due_schedules(connection : DB::Connection, now : Time) : Array(ScheduleInfo)
-    sql = "SELECT #{SCHEDULE_COLUMNS} FROM #{@schedules} WHERE next_at <= ? ORDER BY next_at, name"
-    connection.query_all(sql, Jobs.format_time(now), &->read_schedule(DB::ResultSet))
+  # Up to *limit* schedules whose next time has come by *now*, the earliest first. Leaves out the
+  # schedules named in *except*.
+  def due_schedules(
+    connection : DB::Connection,
+    now : Time,
+    except : Array(String) = [] of String,
+    limit : Int32 = 100,
+  ) : Array(ScheduleInfo)
+    sql = <<-SQL
+      SELECT #{SCHEDULE_COLUMNS} FROM #{@schedules}
+      WHERE next_at <= ? AND name NOT IN (SELECT value FROM json_each(?))
+      ORDER BY next_at, name LIMIT ?
+      SQL
+    connection.query_all(sql, Jobs.format_time(now), except.to_json, limit, &->read_schedule(DB::ResultSet))
   end
 
   # Moves the next time of the schedule *name* from *at* to *next_at*, and records *last_at* as
@@ -417,11 +411,73 @@ class Radbas::Jobs::Queue
       priority,
       max_attempts,
       catch_up ? 1 : 0,
-      Jobs.format_time(schedule.next(now)),
+      Jobs.format_time(Schedule.next!(schedule, now)),
       stamp,
       stamp,
     ] of DB::Any
     connection.exec(sql, args: args)
+  end
+
+  # :nodoc:
+  # Ends the expired leases on their last attempt. Takes the time thrice, then the kinds as a JSON
+  # array.
+  def expire_sql : String
+    <<-SQL
+      UPDATE #{@table}
+      SET status = 'dead', lease_until = NULL, last_error = 'lease expired', updated_at = ?, finished_at = ?
+      WHERE status = 'running' AND lease_until <= ? AND attempts >= max_attempts
+        AND kind IN (SELECT value FROM json_each(?))
+      SQL
+  end
+
+  # :nodoc:
+  # Claims the next due job. Takes the new lease, the time, then the kinds as a JSON array and the
+  # time twice.
+  #
+  # Each kind's next job is the first entry of the kind in an index: one seek per kind, whatever
+  # backlog other kinds have, and the best of those wins.
+  def claim_sql : String
+    <<-SQL
+      UPDATE #{@table}
+      SET status = 'running', attempts = attempts + 1, claims = claims + 1, lease_until = ?, updated_at = ?,
+        last_error = CASE WHEN status = 'running' THEN 'lease expired' ELSE last_error END
+      WHERE id = (
+        SELECT id FROM (
+          SELECT j.id, j.priority, j.run_at FROM json_each(?) k
+          JOIN #{@table} j ON j.id = (
+            SELECT id FROM #{@table}
+            WHERE kind = k.value AND status IN ('queued', 'failed') AND run_at <= ?
+            ORDER BY priority DESC, run_at, id LIMIT 1
+          )
+          UNION ALL
+          SELECT j.id, j.priority, j.run_at FROM json_each(?) k
+          JOIN #{@table} j ON j.id = (
+            SELECT id FROM #{@table}
+            WHERE kind = k.value AND status = 'running' AND lease_until <= ?
+            ORDER BY priority DESC, run_at, id LIMIT 1
+          )
+        )
+        ORDER BY priority DESC, run_at, id LIMIT 1
+      )
+      RETURNING id, kind, json(payload), attempts, claims, max_attempts, run_at, lease_until
+      SQL
+  end
+
+  # :nodoc:
+  # When the next job is due. Takes the kinds as a JSON array twice. One seek per kind, like the
+  # claim.
+  def next_due_sql : String
+    <<-SQL
+      SELECT min(due) FROM (
+        SELECT (
+          SELECT min(run_at) FROM #{@table} WHERE kind = k.value AND status IN ('queued', 'failed')
+        ) AS due FROM json_each(?) k
+        UNION ALL
+        SELECT (
+          SELECT min(lease_until) FROM #{@table} WHERE kind = k.value AND status = 'running'
+        ) FROM json_each(?) k
+      )
+      SQL
   end
 
   # Updates *job* with *set*, only while this claim holds the lease.

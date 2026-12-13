@@ -42,6 +42,45 @@ private def key(name, at : Time) : String
   "schedule:#{name}:#{at.to_unix}"
 end
 
+# A schedule that moves *step* on from the time it is given, which breaks the contract of `next`
+# unless *step* is whole seconds, at least one. Counts the calls of `next`.
+private class Stepping
+  include Jobs::Schedule
+
+  getter calls = Atomic(Int32).new(0)
+
+  def initialize(@step : Time::Span)
+  end
+
+  def next(after time : Time) : Time
+    @calls.add(1)
+    time + @step
+  end
+
+  def spec : String
+    "stepping #{@step.total_milliseconds.to_i}"
+  end
+end
+
+# Counts the write transactions.
+private class CountingConnector
+  include Jobs::Connector
+
+  getter transactions = Atomic(Int32).new(0)
+
+  def initialize(@inner : Jobs::DatabaseConnector)
+  end
+
+  def transaction(& : DB::Connection ->) : Nil
+    @transactions.add(1)
+    @inner.transaction { |connection| yield connection }
+  end
+
+  def read(& : DB::Connection ->) : Nil
+    @inner.read { |connection| yield connection }
+  end
+end
+
 # Runs the block while *scheduler* is started.
 private def running(scheduler, &)
   scheduler.start
@@ -163,20 +202,95 @@ describe Jobs::Scheduler do
     end
   end
 
-  it "logs a schedule it can't read and tries it again later" do
+  it "logs a schedule it can't read, leaves it as it is and tries it again later" do
     with_db do |db|
+      at = NOW + 1.minute
       schedule(db, "unknown")
       db.exec "UPDATE jobs_schedules SET schedule = 'cron * * * * *'"
-      clock = Clock.new(NOW + 1.minute)
+      clock = Clock.new(at)
+      reads = Atomic(Int32).new(0)
+      parse = ->(spec : String) : Jobs::Schedule { reads.add(1); Jobs::Schedule.parse(spec) }
+      connector = Jobs::DatabaseConnector.new(db)
+      scheduler = Jobs::Scheduler.new(connector, Jobs::Queue.new, clock: clock.to_proc, poll: 10.milliseconds, parse: parse)
       Log.capture("radbas.jobs") do |logs|
-        running(scheduler(db, clock)) do
-          eventually { next_at(db, "unknown") == clock.now + 10.seconds }
+        running(scheduler) do
+          eventually { reads.get == 1 }
+          sleep 50.milliseconds
+          reads.get.should eq 1
+          clock.now = at + 10.seconds
+          eventually { reads.get == 2 }
           sleep 50.milliseconds
         end
         logs.check(:error, /could not read the schedule unknown/)
+        logs.check(:error, /could not read the schedule unknown/)
         logs.empty
       end
+      reads.get.should eq 2
+      next_at(db, "unknown").should eq at
+      find(db, "unknown").last_at.should be_nil
       keys(db).should be_empty
+    end
+  end
+
+  it "leaves a schedule it can't read to a scheduler that can" do
+    with_db do |db|
+      at = NOW + 1.minute
+      schedule(db, "custom")
+      db.exec "UPDATE jobs_schedules SET schedule = 'every minute'"
+      clock = Clock.new(at)
+      parse = ->(spec : String) : Jobs::Schedule { spec == "every minute" ? MINUTELY : Jobs::Schedule.parse(spec) }
+      connector = Jobs::DatabaseConnector.new(db)
+      reader = Jobs::Scheduler.new(connector, Jobs::Queue.new, clock: clock.to_proc, poll: 10.milliseconds, parse: parse)
+      running(scheduler(db, clock)) do
+        sleep 50.milliseconds
+        running(reader) do
+          eventually { keys(db).size == 1 }
+          sleep 50.milliseconds
+        end
+      end
+      keys(db).should eq [key("custom", at)]
+      next_at(db, "custom").should eq at + 1.minute
+    end
+  end
+
+  it "refuses a schedule whose next time isn't a later whole second, and skips one stored anyway" do
+    with_db do |db|
+      same = Stepping.new(Time::Span.zero)
+      half = Stepping.new(500.milliseconds)
+      db.using_connection do |connection|
+        expect_raises(ArgumentError) { Jobs::Queue.new.schedule(connection, "same", same, "same", payload, NOW) }
+        expect_raises(ArgumentError) { Jobs::Queue.new.schedule(connection, "half", half, "half", payload, NOW) }
+      end
+      schedule(db, "same")
+      schedule(db, "half")
+      db.exec "UPDATE jobs_schedules SET schedule = 'stepping ' || CASE name WHEN 'same' THEN 0 ELSE 500 END"
+      at = NOW + 1.minute
+      clock = Clock.new(at)
+      parse = ->(spec : String) : Jobs::Schedule { spec == same.spec ? same : half }
+      connector = Jobs::DatabaseConnector.new(db)
+      scheduler = Jobs::Scheduler.new(connector, Jobs::Queue.new, clock: clock.to_proc, poll: 10.milliseconds, parse: parse)
+      Log.capture("radbas.jobs") do |logs|
+        running(scheduler) { sleep 100.milliseconds }
+        logs.check(:error, /could not read the schedule half/)
+        logs.check(:error, /could not read the schedule same/)
+        logs.empty
+      end
+      {same.calls.get, half.calls.get}.should eq({2, 2})
+      {next_at(db, "same"), next_at(db, "half")}.should eq({at, at})
+      keys(db).should be_empty
+    end
+  end
+
+  it "enqueues many due schedules in batches" do
+    with_db do |db|
+      at = NOW + 1.minute
+      250.times { |index| schedule(db, "s#{index}") }
+      clock = Clock.new(at)
+      connector = CountingConnector.new(Jobs::DatabaseConnector.new(db))
+      scheduler = Jobs::Scheduler.new(connector, Jobs::Queue.new, clock: clock.to_proc, poll: 10.milliseconds)
+      running(scheduler) { eventually { keys(db).size == 250 } }
+      connector.transactions.get.should eq 3
+      db.scalar("SELECT count(*) FROM jobs_schedules WHERE next_at = ?", Jobs.format_time(at + 1.minute)).should eq 250
     end
   end
 

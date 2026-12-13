@@ -1,6 +1,7 @@
 require "wait_group"
 
-# Claims jobs and runs them with *workers* fibers, by default in an execution context of its own.
+# Claims jobs and runs them with *workers* fibers, by default in the execution context that
+# creates the runner.
 #
 # One dispatcher fiber claims a job only while a worker is free, and hands it over. While nothing
 # is due it reads when the next job will be, and sleeps until then, at most *poll*: an idle runner
@@ -36,8 +37,8 @@ class Radbas::Jobs::Runner
   @started = false
   @done = WaitGroup.new
 
-  # The jobs run in *context*. Several runners, and the scheduler, may share one. *clock* is for
-  # specs. Starting requires *workers* to be positive.
+  # The jobs run in *context*, by default the current one. Several runners, and the scheduler, may
+  # share one. *clock* is for specs. Starting requires *workers* to be positive.
   def initialize(
     @connector : Connector,
     @queue : Queue,
@@ -46,7 +47,7 @@ class Radbas::Jobs::Runner
     @poll : Time::Span = 1.second,
     @log : ::Log = Jobs::Log,
     @clock : Proc(Time) = -> { Time.utc },
-    @context : Fiber::ExecutionContext? = nil,
+    @context : Fiber::ExecutionContext = Fiber::ExecutionContext.current,
   )
     raise ArgumentError.new("the lease must be positive") unless @lease.positive?
     raise ArgumentError.new("the poll interval must be positive") unless @poll.positive?
@@ -54,11 +55,9 @@ class Radbas::Jobs::Runner
     @ready = Channel(Nil).new(Math.max(@workers, 1))
   end
 
-  # The execution context the jobs run in. Unless one was given, created on first use, with a
-  # thread per worker up to one per CPU: workers are fibers, so I/O-bound jobs don't need more.
-  getter(context : Fiber::ExecutionContext) do
-    Fiber::ExecutionContext::Parallel.new("jobs", Math.max(1, Math.min(@workers, System.cpu_count.to_i)))
-  end
+  # The execution context the jobs run in. Workers are fibers, so I/O-bound jobs share its threads
+  # well; a CPU-bound job holds a thread until it yields, so give those a `Parallel` context.
+  getter context : Fiber::ExecutionContext
 
   # Runs the jobs of *kind* with *handler*. Jobs of kinds without a handler aren't claimed: they
   # wait for a runner that handles them. A failed job runs again after *backoff*, by default the

@@ -1,8 +1,5 @@
 # The DDL of the jobs table, the schedules table `<table>_schedules` and their indexes, for
 # SQLite >= 3.45.
-#
-# A host with migrations of its own copies `.sql` into one of them as written. A later version
-# that changes the tables needs a migration of the host's tables, too.
 module Radbas::Jobs::Schema
   extend self
 
@@ -47,12 +44,12 @@ module Radbas::Jobs::Schema
       SQL
     [
       create_table,
-      # covers the claim's filters on kind and status, so the planner walks it in order even with
-      # statistics; older SQLite doesn't count a column of the partial WHERE as covered
-      "CREATE INDEX #{table}__due ON #{table} (priority DESC, run_at, id, kind, status) " \
+      # kind first: the claim and `Queue#next_due` seek each kind they handle, so a backlog of other
+      # kinds costs nothing, and the first entry of a kind is its next job
+      "CREATE INDEX #{table}__due ON #{table} (kind, priority DESC, run_at, id) " \
       "WHERE status IN ('queued', 'failed')",
-      "CREATE INDEX #{table}__run_at ON #{table} (run_at) WHERE status IN ('queued', 'failed')",
-      "CREATE INDEX #{table}__lease ON #{table} (lease_until) WHERE status = 'running'",
+      "CREATE INDEX #{table}__run_at ON #{table} (kind, run_at) WHERE status IN ('queued', 'failed')",
+      "CREATE INDEX #{table}__lease ON #{table} (kind, lease_until) WHERE status = 'running'",
       "CREATE UNIQUE INDEX #{table}__key ON #{table} (key) " \
       "WHERE key IS NOT NULL AND (key_scope = 'pruned' OR status IN ('queued', 'failed', 'running'))",
       "CREATE INDEX #{table}__finished ON #{table} (finished_at) WHERE finished_at IS NOT NULL",

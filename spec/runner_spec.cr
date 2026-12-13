@@ -12,8 +12,9 @@ private def runner(
   lease = 1.minute,
   poll = 10.milliseconds,
   backoff = Jobs::Backoff.new(1.millisecond, 1.millisecond),
+  clock = -> { Time.utc },
 ) : Jobs::Runner
-  Jobs::Runner.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new(backoff: backoff), workers, lease, poll)
+  Jobs::Runner.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new(backoff: backoff), workers, lease, poll, clock: clock)
 end
 
 # A connector whose transactions fail while *failing* is set.
@@ -191,9 +192,9 @@ describe Jobs::Runner do
   it "puts a snoozed job back without using up an attempt" do
     with_db do |db|
       id = enqueue(db, max_attempts: 1)
-      before = Time.utc
-      running(runner(db).handle("mail") { raise Jobs::Snooze.new(1.hour) }) do
-        eventually { Jobs.parse_time(row(db, id).run_at) >= before + 1.hour }
+      now = Time.utc.at_beginning_of_second + 1.second
+      running(runner(db, clock: -> { now }).handle("mail") { raise Jobs::Snooze.new(1.hour) }) do
+        eventually { row(db, id).run_at == Jobs.format_time(now + 1.hour) }
       end
       snoozed = row(db, id)
       snoozed.status.should eq "queued"
@@ -291,18 +292,28 @@ describe Jobs::Runner do
       ran = Atomic(Int32).new(0)
       snoozed = enqueue(db)
       failed = enqueue(db, kind: "report", max_attempts: 1)
-      before = Time.utc
-      runner = runner(db)
+      now = Time.utc.at_beginning_of_second + 1.second
+      runner = runner(db, clock: -> { now })
         .around { |job, _context, call| job.kind == "mail" ? raise Jobs::Snooze.new(1.hour) : call.call }
         .around { raise "closed" }
         .handle("mail") { ran.add(1) }
         .handle("report") { ran.add(1) }
       running(runner) do
-        eventually { row(db, failed).status == "dead" && Jobs.parse_time(row(db, snoozed).run_at) >= before + 1.hour }
+        eventually { row(db, failed).status == "dead" && row(db, snoozed).run_at == Jobs.format_time(now + 1.hour) }
       end
       ran.get.should eq 0
       row(db, failed).last_error.should eq "closed (Exception)"
       row(db, snoozed).attempts.should eq 0
+    end
+  end
+
+  it "runs the jobs in the current execution context by default" do
+    with_db do |db|
+      seen = Channel(Fiber::ExecutionContext).new(1)
+      enqueue(db)
+      runner = runner(db).handle("mail") { seen.send(Fiber::ExecutionContext.current) }
+      runner.context.should be Fiber::ExecutionContext.current
+      running(runner) { seen.receive.should be Fiber::ExecutionContext.current }
     end
   end
 

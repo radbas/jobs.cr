@@ -8,10 +8,22 @@ private def queue : Jobs::Queue
   Jobs::Queue.new(backoff: Jobs::Backoff.new(jitter: 0.0))
 end
 
-private def enqueue(db, kind = "mail", run_at = NOW, priority = 0, max_attempts = 5, key = nil) : Int64
+private def enqueue(
+  db,
+  kind = "mail",
+  run_at = NOW,
+  priority = 0,
+  max_attempts = 5,
+  key = nil,
+  unique = Jobs::Unique::WhileActive,
+) : Int64
   db.using_connection do |connection|
-    queue.enqueue(connection, kind, payload, NOW, run_at, priority, max_attempts, key) || raise "duplicate key"
+    queue.enqueue(connection, kind, payload, NOW, run_at, priority, max_attempts, key, unique) || raise "duplicate key"
   end
+end
+
+private def next_due(db, kinds = KINDS) : Time?
+  db.using_connection { |connection| queue.next_due(connection, kinds) }
 end
 
 private def claim(db, now = NOW, kinds = KINDS) : Jobs::Job?
@@ -57,15 +69,42 @@ describe Jobs::Queue do
     end
   end
 
-  it "uses its indexes to claim and to tell when the next job is due" do
+  it "claims across kinds by priority, then run_at, with expired leases among them" do
     with_db do |db|
-      plan = ->(sql : String) do
-        db.query_all("EXPLAIN QUERY PLAN #{sql}", "x", NOW.to_s, as: {Int64, Int64, Int64, String}).map(&.[3]).join("\n")
+      expired = enqueue(db, kind: "report", priority: 1, run_at: NOW - 1.hour)
+      claim(db, NOW - 1.hour)
+      mail = enqueue(db, kind: "mail", run_at: NOW - 2.minutes)
+      report = enqueue(db, kind: "report", priority: 1, run_at: NOW - 1.minute)
+      urgent = enqueue(db, kind: "mail", priority: 2)
+      other = enqueue(db, kind: "other", priority: 9, run_at: NOW - 3.minutes)
+      enqueue(db, kind: "mail", priority: 5, run_at: NOW + 1.second)
+      enqueue(db, kind: "report", priority: 5, run_at: NOW + 2.seconds)
+
+      next_due(db).should eq NOW - 1.hour + LEASE
+      next_due(db, ["other"]).should eq NOW - 3.minutes
+      next_due(db, ["nothing"]).should be_nil
+      Array.new(5) { claim(db).try(&.id) }.should eq [urgent, expired, report, mail, nil]
+      next_due(db).should eq NOW + 1.second
+      claim(db, NOW + 1.hour, ["other"]).try(&.id).should eq other
+    end
+  end
+
+  it "seeks each kind in its indexes instead of scanning the table" do
+    with_db do |db|
+      stamp = Jobs.format_time(NOW)
+      kinds = KINDS.to_json
+      plan = ->(sql : String, args : Array(DB::Any)) do
+        db.query_all("EXPLAIN QUERY PLAN #{sql}", args: args, as: {Int64, Int64, Int64, String}).map(&.[3])
       end
-      plan.call("SELECT min(run_at) FROM jobs WHERE status IN ('queued', 'failed') AND kind IN (?) AND ? IS NOT NULL")
-        .should contain "INDEX jobs__run_at"
-      plan.call("SELECT id FROM jobs WHERE status IN ('queued', 'failed') AND kind IN (?) AND run_at <= ? " \
-                "ORDER BY priority DESC, run_at, id LIMIT 1").should contain "COVERING INDEX jobs__due"
+      claim_plan = plan.call(queue.claim_sql, [stamp, stamp, kinds, stamp, kinds, stamp] of DB::Any)
+      next_due_plan = plan.call(queue.next_due_sql, [kinds, kinds] of DB::Any)
+      expire_plan = plan.call(queue.expire_sql, [stamp, stamp, stamp, kinds] of DB::Any)
+      {claim_plan, next_due_plan, expire_plan}.each do |steps|
+        steps.select(&.matches?(/\bSCAN (jobs|j)\b/)).should be_empty
+      end
+      claim_plan.join("\n").should contain "INDEX jobs__due"
+      claim_plan.join("\n").should contain "INDEX jobs__lease"
+      next_due_plan.join("\n").should contain "INDEX jobs__run_at"
     end
   end
 
@@ -180,7 +219,7 @@ describe Jobs::Queue do
 
   it "prunes finished jobs, which frees their keys" do
     with_db do |db|
-      done = enqueue(db, key: "k")
+      done = enqueue(db, key: "k", unique: Jobs::Unique::UntilPruned)
       dead = enqueue(db, max_attempts: 1)
       waiting = enqueue(db)
       db.using_connection do |connection|
@@ -188,12 +227,26 @@ describe Jobs::Queue do
         jobs.map(&.id).should eq [done, dead]
         queue.succeed(connection, jobs[0], NOW)
         queue.fail(connection, jobs[1], "boom", NOW)
+        queue.enqueue(connection, "mail", payload, NOW, key: "k").should be_nil
 
         queue.prune(connection, NOW).should eq 0
         queue.prune(connection, NOW + 1.millisecond).should eq 2
         queue.enqueue(connection, "mail", payload, NOW, key: "k").should_not be_nil
       end
       row(db, waiting).status.should eq "queued"
+    end
+  end
+
+  it "prunes at most limit jobs at a time" do
+    with_db do |db|
+      db.using_connection do |connection|
+        5.times { queue.enqueue(connection, "mail", payload, NOW) }
+        connection.exec "UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(NOW)
+        waiting = queue.enqueue(connection, "mail", payload, NOW) || fail "not added"
+        Array.new(4) { queue.prune(connection, NOW + 1.second, limit: 2) }.should eq [2, 2, 1, 0]
+        queue.find(connection, waiting).should_not be_nil
+        expect_raises(ArgumentError) { queue.prune(connection, NOW, limit: 0) }
+      end
     end
   end
 end
@@ -287,14 +340,28 @@ describe "Jobs::Queue keys" do
     end
   end
 
-  it "keeps a key unique until pruned by default, also against a key that is unique while active" do
+  it "keeps a key while active by default" do
     with_db do |db|
       db.using_connection do |connection|
-        queue.enqueue(connection, "mail", payload, NOW, key: "k").should_not be_nil
+        first = queue.enqueue(connection, "mail", payload, NOW, key: "k") || fail "not added"
+        queue.find(connection, first).try(&.unique).should eq Jobs::Unique::WhileActive
+        queue.enqueue(connection, "mail", payload, NOW, key: "k").should be_nil
         job = queue.claim(connection, NOW, LEASE, KINDS) || fail "not claimed"
         queue.succeed(connection, job, NOW).should be_true
+        queue.enqueue(connection, "mail", payload, NOW, key: "k").should_not be_nil
+      end
+    end
+  end
+
+  it "keeps a key unique until pruned, also against a key that is unique while active" do
+    with_db do |db|
+      db.using_connection do |connection|
+        pruned = Jobs::Unique::UntilPruned
+        queue.enqueue(connection, "mail", payload, NOW, key: "k", unique: pruned).should_not be_nil
+        job = queue.claim(connection, NOW, LEASE, KINDS) || fail "not claimed"
+        queue.succeed(connection, job, NOW).should be_true
+        queue.enqueue(connection, "mail", payload, NOW, key: "k", unique: pruned).should be_nil
         queue.enqueue(connection, "mail", payload, NOW, key: "k").should be_nil
-        queue.enqueue(connection, "mail", payload, NOW, key: "k", unique: Jobs::Unique::WhileActive).should be_nil
       end
     end
   end

@@ -60,7 +60,7 @@ connector.transaction do |connection|
   queue.schedule(connection, "cleanup", Radbas::Jobs::Interval.new(1.hour, 17.minutes), "cleanup")
 end
 scheduler = Radbas::Jobs::Scheduler.new(connector, queue)
-scheduler.start(runner.context)
+scheduler.start
 
 # On shutdown, stop enqueueing, then wait up to 25 seconds for running jobs.
 scheduler.stop
@@ -73,7 +73,15 @@ runner.stop
 
 - `enqueue(connection, payload, run_at:, priority:, max_attempts:, key:, unique:)` adds a typed job and returns its id. `enqueue(connection, kind, payload, …)` does the same for a kind and a `JSON::Any`.
 - `claim`, `extend`, `succeed`, `fail`, `discard` and `snooze` are what the runner uses. `next_due` tells when the next job is due, with a read only.
-- `prune(connection, finished_before)` deletes the jobs that succeeded, are dead or cancelled. Call it now and then, e.g. from a scheduled job.
+- `prune(connection, finished_before, limit:)` deletes the jobs that succeeded, are dead or cancelled. Call it now and then, e.g. from a scheduled job. With `limit`, it deletes at most that many, so a large backlog goes in batches that each hold the write lock briefly:
+
+  ```crystal
+  loop do
+    pruned = 0_i64
+    connector.transaction { |connection| pruned = queue.prune(connection, 30.days.ago, limit: 1000) }
+    break if pruned < 1000
+  end
+  ```
 - `schedule`, `unschedule` and the other schedule methods manage the stored schedules, see The scheduler.
 
 Its tables are `jobs` and `jobs_schedules`. For others, pass the name to `Queue.new(table: "…")` and `Schema.create(connection, "…")`: the schedules table is the name with `_schedules`.
@@ -87,13 +95,10 @@ A type that includes `JSON::Serializable` and `Radbas::Jobs::Payload` is a job o
 Its kind is the type's name. Define `self.job_kind` to keep the kind stable when you rename the type, and `self.job_priority` or `self.job_max_attempts` to change the defaults for it. Define `job_key` to give its jobs a key by default, and `self.job_unique` for how long it holds (see Keys):
 
 ```crystal
+# One pending sync per user.
 struct SyncUser
   include JSON::Serializable
   include Radbas::Jobs::Payload
-
-  def self.job_unique : Radbas::Jobs::Unique
-    Radbas::Jobs::Unique::WhileActive
-  end
 
   getter user_id : Int64
 
@@ -112,8 +117,8 @@ A `key:` given to `enqueue` replaces it, `key: nil` included. The scheduler keys
 
 With a `key`, a second job with the same key is not added: `enqueue` returns `nil`. How long the key holds is up to `unique`:
 
-- `Unique::UntilPruned` (the default): until the first job is pruned, also after it ended. Scheduler keys work this way.
-- `Unique::WhileActive`: while the first job is queued, failed or running. Once it ended, the key is free: one pending job per key, e.g. `"sync:user:42"`.
+- `Unique::WhileActive` (the default): while the first job is queued, failed or running. Once it ended, the key is free: one pending job per key, e.g. `"sync:user:42"`.
+- `Unique::UntilPruned`: until the first job is pruned, also after it ended: a job that runs once, ever. Scheduler keys work this way.
 
 For at most one job per time window, put the window in the key, e.g. `"digest:user:42:#{now.to_unix // 3600}"` for one an hour.
 
@@ -124,11 +129,12 @@ For at most one job per time window, put the window in the key, e.g. `"digest:us
 - `retry(connection, id)` runs a dead, failed or cancelled job again now, with at least one attempt left. It returns `false` if the job's `WhileActive` key is taken.
 - `cancel(connection, id)` cancels a queued or failed job. A running job can't be cancelled: its handler decides.
 
-`Schema.sql` is the DDL of both tables. If you manage your schema with migrations, copy it into one as it is. A later version that changes the tables needs another migration.
-
 ### The runner
 
-`Runner` claims jobs with one dispatcher fiber and runs them with *workers* fibers. By default they run in an execution context of its own (`Fiber::ExecutionContext::Parallel`), with a thread per worker up to one per CPU; pass `context:` to choose it.
+`Runner` claims jobs with one dispatcher fiber and runs them with *workers* fibers, in the execution context that creates the runner. Fibers suit I/O-bound jobs; a CPU-heavy handler holds its thread until it yields, and blocks the other fibers there. For parallelism, pass `context: Fiber::ExecutionContext::Parallel.new("jobs", 4)`.
+
+> [!WARNING]
+> crystal-db's statements on a `DB::Database` itself (`db.exec`, `db.query`, `db.scalar`) aren't safe across threads: with crystal-db 0.15 they crashed under a `Parallel` context. With one, the whole process, handlers *and* the rest of your application, must use explicit connections: `db.using_connection`, or `connector.transaction` and `connector.read`. The runner and the scheduler only use those.
 
 - Jobs are claimed only for kinds with a handler. Other kinds wait for a runner that handles them.
 - While idle, the runner reads when the next job is due and sleeps until then, at most `poll` (default 1 second): one read per poll, no writes.
@@ -184,9 +190,24 @@ A schedule is a row of `jobs_schedules`: a job template with a `Schedule` and th
 - `unschedule(connection, name)` deletes it. `schedules(connection)` and `find_schedule(connection, name)` return `ScheduleInfo`s, for an admin page.
 - `tick(connection, name, at)` enqueues the schedule's job for a time of your choice and leaves its next time as it is.
 
-`Interval.new(every, offset)` is aligned to the Unix epoch in UTC, so all processes and restarts agree on its times. A schedule is stored as its `spec`, e.g. `"interval 3600 1020"`, and read back with `Schedule.parse`. Your own `Schedule` needs `next(after : Time) : Time` and `spec : String`; pass a parser that reads it to `Scheduler.new(…, parse: ->(spec : String) : Radbas::Jobs::Schedule { … })`. A spec the scheduler can't read is logged and tried again after `retry` (default 10 seconds).
+`Interval.new(every, offset)` is aligned to the Unix epoch in UTC, so all processes and restarts agree on its times. A schedule is stored as its `spec`, e.g. `"interval 3600 1020"`, and read back with `Schedule.parse`. Your own `Schedule` needs `next(after : Time) : Time` and `spec : String`. Pass a parser that reads it, and falls back to `Schedule.parse` for the others, to `Scheduler.new`:
 
-The scheduler reads when the next schedule is due and sleeps until then, at most `poll` (default 1 second), so it sees new schedules soon. When one is due, it moves the schedule's next time on and enqueues the job, in one transaction, with the key `schedule:<name>:<Unix time>`. The move only succeeds from the time it read, so two processes never enqueue the same time twice, and since the next time is stored, a restart doesn't either, also after the job was pruned.
+```crystal
+parse = ->(spec : String) : Radbas::Jobs::Schedule do
+  spec.starts_with?("cron ") ? Cron.parse(spec) : Radbas::Jobs::Schedule.parse(spec)
+end
+scheduler = Radbas::Jobs::Scheduler.new(connector, queue, parse: parse)
+```
+
+Your `Schedule` keeps a contract that `schedule` and the scheduler check:
+
+- `next` returns a time strictly later than the one it gets, in whole seconds: an earlier one would make the scheduler loop, and two times in one second would share a key.
+- `next` gets a time in UTC. A schedule in another zone converts it first, e.g. with `time.in(location)`: some cron libraries compute in the location of the time they are given.
+- `spec` is canonical: equal schedules have the same spec, since `schedule` compares specs to tell a change.
+
+Every process that runs a `Scheduler` needs the parser. A scheduler that can't read a spec, or whose `next` breaks the contract, logs it and leaves the schedule as it is, so one that can read it enqueues it on time; it tries again after `retry` (default 10 seconds).
+
+The scheduler reads when the next schedule is due and sleeps until then, at most `poll` (default 1 second), so it sees new schedules soon. When one is due, it moves the schedule's next time on and enqueues the job, in one transaction of at most 100 schedules, with the key `schedule:<name>:<Unix time>`. The move only succeeds from the time it read, so two processes never enqueue the same time twice, and since the next time is stored, a restart doesn't either, also after the job was pruned.
 
 A time missed by more than `grace` (default 1 minute), e.g. while no process ran, is skipped. With `catch_up: true` the schedule enqueues the first missed time instead, once. Either way it goes on with the first time from now.
 

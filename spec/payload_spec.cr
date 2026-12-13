@@ -88,7 +88,7 @@ describe Jobs::Payload do
       db.using_connection do |connection|
         queue = Jobs::Queue.new
         Greet.new("John").job_key.should be_nil
-        Greet.job_unique.should eq Jobs::Unique::UntilPruned
+        Greet.job_unique.should eq Jobs::Unique::WhileActive
         first = queue.enqueue(connection, SyncUser.new(1), NOW) || fail "not added"
         info = queue.find(connection, first) || fail "not found"
         {info.key, info.unique}.should eq({"sync:user:1", Jobs::Unique::WhileActive})

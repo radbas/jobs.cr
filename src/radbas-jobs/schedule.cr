@@ -3,11 +3,27 @@
 # A schedule is stored as its `#spec`, which `Schedule.parse` reads back. A schedule of your own
 # comes with a parser of its own, see `Scheduler.new`.
 module Radbas::Jobs::Schedule
-  # The first time of the schedule after *time*, never *time* itself.
+  # The first time of the schedule after *time*: strictly later, in whole seconds. *time* is in
+  # UTC; a schedule in another zone converts it first.
   abstract def next(after time : Time) : Time
 
-  # The stored form: its type, a space and its arguments, e.g. `"interval 3600 1020"`.
+  # The stored form: its type, a space and its arguments, e.g. `"interval 3600 1020"`. Equal
+  # schedules have the same spec, since `Queue#schedule` compares specs to tell a change.
   abstract def spec : String
+
+  # :nodoc:
+  # `#next`, checked: raises `ArgumentError` unless the time is later than *time* and in whole
+  # seconds. An earlier one would make the scheduler loop, and two times in one second would share
+  # a job key.
+  def self.next!(schedule : Schedule, after time : Time) : Time
+    next_time = schedule.next(time)
+    unless next_time > time && next_time.nanosecond == 0
+      raise ArgumentError.new(
+        "the schedule #{schedule.spec.inspect} gave #{next_time} after #{time}, not a later whole second"
+      )
+    end
+    next_time
+  end
 
   # Reads a `#spec` back. Raises `ArgumentError` if it isn't one.
   def self.parse(spec : String) : Schedule
