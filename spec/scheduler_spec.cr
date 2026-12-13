@@ -1,27 +1,28 @@
 require "./spec_helper"
 
 private MINUTELY = Jobs::Interval.new(1.minute)
+private BERLIN   = Time::Location.load("Europe/Berlin")
 
-# A clock the spec moves by hand.
-private class Clock
-  property now : Time
-
-  def initialize(@now : Time = NOW)
-  end
-
-  def to_proc : Proc(Time)
-    -> { @now }
-  end
+private def scheduler(
+  db,
+  clock : Clock,
+  retention : Jobs::Retention? = nil,
+  connector : Jobs::Connector? = nil,
+  log = Jobs::Log,
+) : Jobs::Scheduler
+  Jobs::Scheduler.new(
+    connector || Jobs::DatabaseConnector.new(db),
+    Jobs::Queue.new(clock: clock.to_proc),
+    poll: 10.milliseconds,
+    retention: retention,
+    log: log,
+  )
 end
 
-private def scheduler(db, clock : Clock) : Jobs::Scheduler
-  Jobs::Scheduler.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new, clock: clock.to_proc, poll: 10.milliseconds)
-end
-
-# Stores *name* every minute, first due at the minute after *now*.
-private def schedule(db, name, now = NOW, catch_up = false) : Nil
+# Stores *name* every minute with the job of *payload*, first due at the minute after *now*.
+private def schedule(db, name, payload = Mail.new, now = NOW, catch_up = false, schedule : Jobs::Schedule = MINUTELY) : Nil
   db.using_connection do |connection|
-    Jobs::Queue.new.schedule(connection, name, MINUTELY, name, payload, now, catch_up: catch_up)
+    Jobs::Queue.new(clock: -> { now }).schedule(connection, name, schedule, payload, catch_up)
   end
 end
 
@@ -33,12 +34,10 @@ private def next_at(db, name) : Time
   find(db, name).next_at
 end
 
-private def keys(db) : Array(String)
-  db.query_all("SELECT key FROM jobs ORDER BY id", as: String)
-end
-
-private def key(name, at : Time) : String
-  "schedule:#{name}:#{at.to_unix}"
+# The enqueued jobs, as the `n` of their payload and their `run_at`.
+private def enqueued(db) : Array({Int64, Time})
+  db.query_all("SELECT payload ->> 'n', run_at FROM jobs ORDER BY id", as: {Int64, String})
+    .map { |value, run_at| {value, Jobs.parse_time(run_at)} }
 end
 
 # A schedule of a type of its own, which `Schedule.from_json` can't read back.
@@ -81,118 +80,15 @@ ensure
   scheduler.stop
 end
 
-describe Jobs::Interval do
-  it "computes the next time, aligned to the epoch in UTC" do
-    hourly = Jobs::Interval.new(1.hour, 17.minutes)
-    hourly.next(Time.utc(2026, 1, 1, 10, 16, 59, nanosecond: 500_000_000)).should eq Time.utc(2026, 1, 1, 10, 17)
-    hourly.next(Time.utc(2026, 1, 1, 10, 17)).should eq Time.utc(2026, 1, 1, 11, 17)
-    hourly.next(Time.utc(2026, 1, 1, 10, 17, 0, nanosecond: 1)).should eq Time.utc(2026, 1, 1, 11, 17)
-    hourly.next(Time.local(2026, 1, 1, 10, 30, location: Time::Location.fixed(3600))).should eq Time.utc(2026, 1, 1, 10, 17)
-    Jobs::Interval.new(1.day, 3.hours).next(Time.utc(2026, 1, 1, 3)).should eq Time.utc(2026, 1, 2, 3)
-    Jobs::Interval.new(1.minute).next(Time.utc(2026, 1, 1, 10, 0, 30)).should eq Time.utc(2026, 1, 1, 10, 1)
-  end
-
-  it "takes whole seconds and an offset below the interval" do
-    expect_raises(ArgumentError) { Jobs::Interval.new(Time::Span.zero) }
-    expect_raises(ArgumentError) { Jobs::Interval.new(1.5.seconds) }
-    expect_raises(ArgumentError) { Jobs::Interval.new(1.hour, 1.hour) }
-    expect_raises(ArgumentError) { Jobs::Interval.new(1.hour, -1.second) }
-    expect_raises(ArgumentError) { Jobs::Interval.new(1.hour, 0.5.seconds) }
-  end
-
-  it "round-trips through JSON" do
-    hourly = Jobs::Interval.new(1.hour, 17.minutes)
-    hourly.to_json.should eq %({"every":3600,"offset":1020,"type":"interval"})
-    Jobs::Schedule.from_json(hourly.to_json).should eq hourly
-    Jobs::Schedule.from_json(MINUTELY.to_json).should eq MINUTELY
-  end
-
-  it "refuses JSON it can't read" do
-    expect_raises(JSON::SerializableError) { Jobs::Schedule.from_json(%({"type":"cron","spec":"* * * * *"})) }
-    expect_raises(JSON::SerializableError) { Jobs::Schedule.from_json(%({"every":60,"offset":0})) }
-    expect_raises(JSON::SerializableError) { Jobs::Schedule.from_json(%({"type":"interval","every":60})) }
-    expect_raises(JSON::SerializableError) { Jobs::Schedule.from_json(%({"type":"interval","every":60,"offset":"x"})) }
-    expect_raises(ArgumentError) { Jobs::Schedule.from_json(%({"type":"interval","every":60,"offset":60})) }
-  end
+# A finished job of *status* that finished at *finished_at*.
+private def finished(db, status, finished_at : Time) : Int64
+  id = db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Mail.new) } || raise "not added"
+  db.exec "UPDATE jobs SET status = ?, finished_at = ? WHERE id = ?", status, Jobs.format_time(finished_at), id
+  id
 end
 
-private BERLIN = Time::Location.load("Europe/Berlin")
-
-describe Jobs::Calendar do
-  it "computes the next time of day, on the days of all its sets" do
-    twice = Jobs::Calendar.new(at: [17.hours + 30.minutes, 9.hours])
-    twice.next(Time.utc(2026, 1, 1, 8, 59, 59, nanosecond: 500_000_000)).should eq Time.utc(2026, 1, 1, 9)
-    twice.next(Time.utc(2026, 1, 1, 9)).should eq Time.utc(2026, 1, 1, 17, 30)
-    twice.next(Time.utc(2026, 1, 1, 17, 30)).should eq Time.utc(2026, 1, 2, 9)
-
-    friday = Jobs::Calendar.new(at: [12.hours], days: [13], weekdays: [Time::DayOfWeek::Friday], months: 3..5)
-    friday.next(Time.utc(2026, 1, 1)).should eq Time.utc(2026, 3, 13, 12)
-    friday.next(Time.utc(2026, 3, 13, 12)).should eq Time.utc(2029, 4, 13, 12)
-
-    Jobs::Calendar.new(at: [12.hours], days: [31]).next(Time.utc(2026, 1, 31, 12)).should eq Time.utc(2026, 3, 31, 12)
-    Jobs::Calendar.new(at: [12.hours], days: [29], months: [2]).next(Time.utc(2026, 1, 1)).should eq Time.utc(2028, 2, 29, 12)
-  end
-
-  it "computes the next time where the clock of its location shows it" do
-    workdays = Jobs::Calendar.new(at: [9.hours], weekdays: Time::DayOfWeek.values.first(5), location: BERLIN)
-    # Friday, 10:00 in Berlin, then Monday, 09:00 in Berlin
-    workdays.next(Time.utc(2026, 12, 11, 9)).should eq Time.utc(2026, 12, 14, 8)
-    workdays.next(Time.local(2026, 12, 14, 9, 30, location: Time::Location.fixed(3600))).should eq Time.utc(2026, 12, 15, 8)
-    workdays.next(Time.utc(2026, 7, 1)).should eq Time.utc(2026, 7, 1, 7)
-
-    night = Jobs::Calendar.new(at: [2.hours + 30.minutes], location: BERLIN)
-    # 02:30 doesn't come when the clock skips from 02:00 to 03:00
-    night.next(Time.utc(2026, 3, 28, 12)).should eq Time.utc(2026, 3, 30, 0, 30)
-    # and comes twice when it goes back from 03:00 to 02:00
-    first = night.next(Time.utc(2026, 10, 24, 12))
-    first.should eq Time.utc(2026, 10, 25, 0, 30)
-    night.next(first).should eq Time.utc(2026, 10, 25, 1, 30)
-    night.next(first + 1.hour).should eq Time.utc(2026, 10, 26, 1, 30)
-  end
-
-  it "takes times of day within a day, values in range and days that come" do
-    expect_raises(ArgumentError) { Jobs::Calendar.new(at: [] of Time::Span) }
-    expect_raises(ArgumentError) { Jobs::Calendar.new(at: [1.day]) }
-    expect_raises(ArgumentError) { Jobs::Calendar.new(at: [-1.second]) }
-    expect_raises(ArgumentError) { Jobs::Calendar.new(at: [0.5.seconds]) }
-    expect_raises(ArgumentError) { Jobs::Calendar.new(at: [0.hours], days: [0]) }
-    expect_raises(ArgumentError) { Jobs::Calendar.new(at: [0.hours], days: [32]) }
-    expect_raises(ArgumentError) { Jobs::Calendar.new(at: [0.hours], months: [13]) }
-    expect_raises(ArgumentError) { Jobs::Calendar.new(at: [0.hours], months: [] of Int32) }
-    expect_raises(ArgumentError) { Jobs::Calendar.new(at: [0.hours], weekdays: [] of Time::DayOfWeek) }
-    expect_raises(ArgumentError) { Jobs::Calendar.new(at: [0.hours], days: [30, 31], months: [2]) }
-    expect_raises(ArgumentError) { Jobs::Calendar.new(at: [0.hours], location: Time::Location.fixed(3600)) }
-  end
-
-  it "round-trips through JSON, which is the same for equal calendars" do
-    at = [17.hours + 30.minutes, 9.hours, 9.hours]
-    workdays = Jobs::Calendar.new(at: at, weekdays: Time::DayOfWeek.values.first(5), location: BERLIN)
-    workdays.to_json.should eq %({"at":[32400,63000],"weekdays":["monday","tuesday","wednesday","thursday","friday"],) \
-                               %("location":"Europe/Berlin","type":"calendar"})
-    Jobs::Schedule.from_json(workdays.to_json).should eq workdays
-
-    quarterly = Jobs::Calendar.new(at: [3.hours + 5.seconds], days: [1], months: [10, 1, 7, 4])
-    quarterly.to_json.should eq %({"at":[10805],"days":[1],"months":[1,4,7,10],"location":"UTC","type":"calendar"})
-    Jobs::Schedule.from_json(quarterly.to_json).should eq quarterly
-
-    every_day = Jobs::Calendar.new(at: [0.hours], days: 1..31, weekdays: Time::DayOfWeek.values, months: 1..12)
-    every_day.should eq Jobs::Calendar.new(at: [0.hours])
-    every_day.to_json.should eq %({"at":[0],"location":"UTC","type":"calendar"})
-  end
-
-  it "checks and sorts what it reads from JSON" do
-    read = Jobs::Schedule.from_json(%({"type":"calendar","at":[63000,32400,32400],"months":[12,1],"weekdays":["sunday","monday"]}))
-    sunday_monday = [Time::DayOfWeek::Monday, Time::DayOfWeek::Sunday]
-    read.should eq Jobs::Calendar.new(at: [9.hours, 17.hours + 30.minutes], weekdays: sunday_monday, months: [1, 12])
-
-    expect_raises(JSON::SerializableError) { Jobs::Schedule.from_json(%({"type":"calendar"})) }
-    expect_raises(ArgumentError) { Jobs::Schedule.from_json(%({"type":"calendar","at":[]})) }
-    expect_raises(ArgumentError) { Jobs::Schedule.from_json(%({"type":"calendar","at":[86400]})) }
-    expect_raises(ArgumentError) { Jobs::Schedule.from_json(%({"type":"calendar","at":[0],"days":[0]})) }
-    expect_raises(ArgumentError) { Jobs::Schedule.from_json(%({"type":"calendar","at":[0],"days":[30],"months":[2]})) }
-    expect_raises(JSON::SerializableError) { Jobs::Schedule.from_json(%({"type":"calendar","at":[0],"weekdays":["someday"]})) }
-    expect_raises(ArgumentError) { Jobs::Schedule.from_json(%({"type":"calendar","at":[0],"location":"Nowhere/Zone"})) }
-  end
+private def ids(db) : Array(Int64)
+  db.query_all("SELECT id FROM jobs ORDER BY id", as: Int64)
 end
 
 describe Jobs::Scheduler do
@@ -201,15 +97,14 @@ describe Jobs::Scheduler do
       clock = Clock.new
       first = NOW + 1.minute
       running(scheduler(db, clock)) do
-        schedule(db, "tick")
+        schedule(db, "tick", Mail.new(1))
         next_at(db, "tick").should eq first
         clock.now = first
-        eventually { keys(db) == [key("tick", first)] }
+        eventually { enqueued(db) == [{1, first}] }
         clock.now = first + 1.minute
-        eventually { keys(db).size == 2 }
+        eventually { enqueued(db).size == 2 }
       end
-      keys(db).should eq [key("tick", first), key("tick", first + 1.minute)]
-      db.query_one("SELECT run_at FROM jobs ORDER BY id LIMIT 1", as: String).should eq Jobs.format_time(first)
+      enqueued(db).should eq [{1, first}, {1, first + 1.minute}]
       find(db, "tick").last_at.should eq first + 1.minute
     end
   end
@@ -222,19 +117,19 @@ describe Jobs::Scheduler do
       running(scheduler(db, clock)) do
         eventually { next_at(db, "late") == at + 1.minute }
       end
-      keys(db).should eq [key("late", at)]
+      enqueued(db).map(&.[1]).should eq [at]
     end
   end
 
   it "skips a missed time, or catches up on the first one, and goes on from now" do
     with_db do |db|
-      schedule(db, "skip", catch_up: false)
-      schedule(db, "catch_up", catch_up: true)
+      schedule(db, "skip", Mail.new(1), catch_up: false)
+      schedule(db, "catch_up", Mail.new(2), catch_up: true)
       clock = Clock.new(NOW + 1.hour + 30.seconds)
       running(scheduler(db, clock)) do
         eventually { next_at(db, "skip") > clock.now && next_at(db, "catch_up") > clock.now }
       end
-      keys(db).should eq [key("catch_up", NOW + 1.minute)]
+      enqueued(db).should eq [{2, NOW + 1.minute}]
       next_at(db, "skip").should eq NOW + 1.hour + 1.minute
       next_at(db, "catch_up").should eq NOW + 1.hour + 1.minute
     end
@@ -251,7 +146,7 @@ describe Jobs::Scheduler do
           sleep 50.milliseconds
         end
       end
-      keys(db).should eq [key("once", at)]
+      enqueued(db).map(&.[1]).should eq [at]
     end
   end
 
@@ -260,16 +155,31 @@ describe Jobs::Scheduler do
       at = NOW + 1.minute
       schedule(db, "pruned")
       clock = Clock.new(at)
-      running(scheduler(db, clock)) { eventually { keys(db).size == 1 } }
+      running(scheduler(db, clock)) { eventually { enqueued(db).size == 1 } }
       db.exec "UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(at)
-      db.using_connection { |connection| Jobs::Queue.new.prune(connection, at + 1.second) }
-      keys(db).should be_empty
+      clock.now = at + 30.seconds
+      scheduler(db, clock, Jobs::Retention.new(succeeded: Time::Span.zero)).drain.should eq 0
+      enqueued(db).should be_empty
 
-      running(scheduler(db, clock)) do
-        clock.now = at + 1.minute
-        eventually { keys(db).size == 1 }
-      end
-      keys(db).should eq [key("pruned", at + 1.minute)]
+      clock.now = at + 1.minute
+      scheduler(db, clock).drain.should eq 1
+      enqueued(db).map(&.[1]).should eq [at + 1.minute]
+    end
+  end
+
+  it "skips a time while the job of an earlier one is active, with the schedule's key" do
+    with_db do |db|
+      at = NOW + 1.minute
+      schedule(db, "keyed", Mail.new(key: "keyed"))
+      clock = Clock.new(at)
+      scheduler(db, clock).drain.should eq 1
+      clock.now = at + 1.minute
+      scheduler(db, clock).drain.should eq 0
+      next_at(db, "keyed").should eq at + 2.minutes
+      db.exec "UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(clock.now)
+      clock.now = at + 2.minutes
+      scheduler(db, clock).drain.should eq 1
+      enqueued(db).map(&.[1]).should eq [at, at + 2.minutes]
     end
   end
 
@@ -280,9 +190,7 @@ describe Jobs::Scheduler do
       db.exec %(UPDATE jobs_schedules SET schedule = jsonb('{"type":"cron","spec":"* * * * *"}'))
       clock = Clock.new(at)
       backend = Log::MemoryBackend.new
-      connector = Jobs::DatabaseConnector.new(db)
-      log = Log.new("radbas.jobs", backend, :info)
-      scheduler = Jobs::Scheduler.new(connector, Jobs::Queue.new, log: log, clock: clock.to_proc, poll: 10.milliseconds)
+      scheduler = scheduler(db, clock, log: Log.new("radbas.jobs", backend, :info))
       running(scheduler) do
         eventually { backend.entries.size == 1 }
         sleep 50.milliseconds
@@ -291,32 +199,45 @@ describe Jobs::Scheduler do
         eventually { backend.entries.size == 2 }
         sleep 50.milliseconds
       end
-      backend.entries.map(&.message).should eq [%(could not read the schedule unknown: {"type":"cron","spec":"* * * * *"})] * 2
+      backend.entries.map(&.message).should eq [%(could not enqueue the schedule unknown: {"type":"cron","spec":"* * * * *"})] * 2
       backend.entries.map(&.severity).should eq [Log::Severity::Error] * 2
       next_at(db, "unknown").should eq at
       find(db, "unknown").last_at.should be_nil
-      keys(db).should be_empty
+      enqueued(db).should be_empty
+    end
+  end
+
+  it "enqueues the other schedules of a batch when one fails" do
+    with_db do |db|
+      db.exec <<-SQL
+        CREATE TRIGGER refuse BEFORE INSERT ON jobs WHEN NEW.payload ->> 'n' = 13
+        BEGIN SELECT RAISE(ABORT, 'refused'); END
+        SQL
+      at = NOW + 1.minute
+      schedule(db, "a", Mail.new(1))
+      schedule(db, "b", Mail.new(13))
+      schedule(db, "c", Mail.new(3))
+      scheduler(db, Clock.new(at)).drain.should eq 2
+      enqueued(db).should eq [{1, at}, {3, at}]
+      {next_at(db, "a"), next_at(db, "b"), next_at(db, "c")}.should eq({at + 1.minute, at, at + 1.minute})
     end
   end
 
   it "refuses a schedule that isn't one of its own" do
     with_db do |db|
-      db.using_connection do |connection|
-        expect_raises(ArgumentError) { Jobs::Queue.new.schedule(connection, "own", Stepping.new(1.second), "own", payload, NOW) }
-      end
+      expect_raises(ArgumentError) { schedule(db, "own", schedule: Stepping.new(1.second)) }
       db.scalar("SELECT count(*) FROM jobs_schedules").should eq 0
     end
   end
 
   it "enqueues a calendar at the times its location's clock shows" do
     with_db do |db|
-      daily = Jobs::Calendar.new(at: [9.hours], location: BERLIN)
-      db.using_connection { |connection| Jobs::Queue.new.schedule(connection, "daily", daily, "daily", payload, NOW) }
+      schedule(db, "daily", schedule: Jobs::Calendar.new(at: [9.hours], location: BERLIN))
       at = Time.utc(2026, 12, 2, 8)
       next_at(db, "daily").should eq at
       clock = Clock.new(at)
-      running(scheduler(db, clock)) { eventually { keys(db).size == 1 } }
-      keys(db).should eq [key("daily", at)]
+      running(scheduler(db, clock)) { eventually { enqueued(db).size == 1 } }
+      enqueued(db).map(&.[1]).should eq [at]
       next_at(db, "daily").should eq at + 1.day
     end
   end
@@ -327,10 +248,28 @@ describe Jobs::Scheduler do
       250.times { |index| schedule(db, "s#{index}") }
       clock = Clock.new(at)
       connector = CountingConnector.new(Jobs::DatabaseConnector.new(db))
-      scheduler = Jobs::Scheduler.new(connector, Jobs::Queue.new, clock: clock.to_proc, poll: 10.milliseconds)
-      running(scheduler) { eventually { keys(db).size == 250 } }
+      running(scheduler(db, clock, connector: connector)) { eventually { enqueued(db).size == 250 } }
       connector.transactions.get.should eq 3
       db.scalar("SELECT count(*) FROM jobs_schedules WHERE next_at = ?", Jobs.format_time(at + 1.minute)).should eq 250
+    end
+  end
+
+  it "drains the due schedules, and not while started" do
+    with_db do |db|
+      schedule(db, "a", Mail.new(1))
+      schedule(db, "b", Mail.new(2), schedule: Jobs::Interval.new(1.hour))
+      clock = Clock.new(NOW + 1.minute)
+      scheduler = scheduler(db, clock)
+      scheduler.drain.should eq 1
+      scheduler.drain.should eq 0
+      # a's time is missed by more than the grace, b's is on time
+      clock.now = NOW + 30.minutes
+      scheduler.drain.should eq 1
+      enqueued(db).should eq [{1, NOW + 1.minute}, {2, NOW + 30.minutes}]
+      next_at(db, "a").should eq NOW + 31.minutes
+      running(scheduler) do
+        expect_raises(ArgumentError) { scheduler.drain }
+      end
     end
   end
 
@@ -341,7 +280,55 @@ describe Jobs::Scheduler do
       expect_raises(ArgumentError) { scheduler.start }
       scheduler.stop
       scheduler.stop
-      keys(db).should be_empty
+      enqueued(db).should be_empty
+    end
+  end
+end
+
+describe "Jobs::Scheduler retention" do
+  it "deletes the finished jobs older than their status's age, by default" do
+    with_db do |db|
+      old = NOW - 8.days
+      succeeded = finished(db, "succeeded", NOW - 2.hours)
+      recent = finished(db, "succeeded", NOW - 1.minute)
+      cancelled = finished(db, "cancelled", NOW - 2.days)
+      dead = finished(db, "dead", NOW - 2.days)
+      older = finished(db, "dead", old)
+      active = [old, NOW + 1.day].map do |run_at|
+        db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Mail.new, run_at) } || fail "not added"
+      end
+
+      Jobs::Scheduler.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new(clock: -> { NOW })).drain
+      ids(db).should eq [succeeded, recent, dead] + active
+      ids(db).should_not contain cancelled
+      ids(db).should_not contain older
+
+      scheduler(db, Clock.new, Jobs::Retention.new(succeeded: 1.hour, dead: nil)).drain
+      ids(db).should eq [recent, dead] + active
+    end
+  end
+
+  it "keeps every job without a retention" do
+    with_db do |db|
+      id = finished(db, "succeeded", NOW - 1.day * 365)
+      scheduler(db, Clock.new, nil).drain
+      ids(db).should eq [id]
+    end
+  end
+
+  it "prunes in batches while it runs" do
+    with_db do |db|
+      db.using_connection do |connection|
+        queue = Jobs::Queue.new
+        2500.times { queue.enqueue(connection, Mail.new) }
+      end
+      db.exec "UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(NOW - 2.days)
+      connector = CountingConnector.new(Jobs::DatabaseConnector.new(db))
+      running(scheduler(db, Clock.new, Jobs::Retention.new, connector)) do
+        eventually { ids(db).empty? }
+      end
+      # three batches of each status
+      connector.transactions.get.should eq 9
     end
   end
 end

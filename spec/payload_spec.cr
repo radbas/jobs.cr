@@ -1,7 +1,6 @@
 require "./spec_helper"
 
 private struct Greet
-  include JSON::Serializable
   include Jobs::Payload
 
   getter name : String
@@ -11,35 +10,34 @@ private struct Greet
 end
 
 private struct SendMail
-  include JSON::Serializable
   include Jobs::Payload
 
   def self.job_kind : String
-    "mail"
+    "send_mail"
   end
 
-  def self.job_priority : Int32
-    7
-  end
-
-  def self.job_max_attempts : Int32
-    2
+  def self.job_backoff : Jobs::Backoff
+    Jobs::Backoff.new(1.hour, jitter: 0.0)
   end
 
   getter to : String
+  getter? urgent : Bool
 
-  def initialize(@to : String)
+  def initialize(@to : String, @urgent : Bool = false)
+  end
+
+  def job_priority : Int32
+    urgent? ? 9 : 1
+  end
+
+  def job_max_attempts : Int32
+    2
   end
 end
 
 # One pending sync per user.
 private struct SyncUser
-  include JSON::Serializable
   include Jobs::Payload
-
-  def self.job_unique : Jobs::Unique
-    Jobs::Unique::WhileActive
-  end
 
   getter user_id : Int64
 
@@ -51,117 +49,103 @@ private struct SyncUser
   end
 end
 
-private def runner(db) : Jobs::Runner
-  Jobs::Runner.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new, 1, poll: 10.milliseconds)
+private def runner(db, queue = Jobs::Queue.new) : Jobs::Runner
+  Jobs::Runner.new(Jobs::DatabaseConnector.new(db), queue, 1, poll: 10.milliseconds)
 end
 
 describe Jobs::Payload do
-  it "has the type's name as kind, and defaults the type may override" do
+  it "is JSON, of the type's name as kind, with defaults the type may override" do
+    Greet.new("John").to_json.should eq %({"name":"John"})
     Greet.job_kind.should eq "Greet"
-    Greet.job_priority.should eq 0
-    Greet.job_max_attempts.should eq 5
-    SendMail.job_kind.should eq "mail"
+    Greet.job_backoff.should eq Jobs::Backoff.new
+    greet = Greet.new("John")
+    {greet.job_priority, greet.job_max_attempts, greet.job_key}.should eq({0, 5, nil})
+
+    SendMail.job_kind.should eq "send_mail"
+    SendMail.new("a").job_priority.should eq 1
+    SendMail.new("a", urgent: true).job_priority.should eq 9
+    SyncUser.new(42).job_key.should eq "sync:user:42"
   end
 
-  it "enqueues a typed job with its type's defaults" do
+  it "enqueues with its type's settings" do
     with_db do |db|
       db.using_connection do |connection|
         queue = Jobs::Queue.new
-        id = queue.enqueue(connection, SendMail.new("john@example.com"), NOW) || fail "not added"
+        id = queue.enqueue(connection, SendMail.new("john@example.com", urgent: true)) || fail "not added"
         info = queue.find(connection, id) || fail "not found"
-        info.kind.should eq "mail"
-        info.priority.should eq 7
-        info.max_attempts.should eq 2
-        info.payload.should eq JSON.parse(%({"to":"john@example.com"}))
-
-        other = queue.enqueue(connection, SendMail.new("b"), NOW, priority: 1, max_attempts: 9) || fail "not added"
-        queue.find(connection, other).try { |job| {job.priority, job.max_attempts} }.should eq({1, 9})
-
-        job = queue.claim(connection, NOW, 1.minute, ["mail"]) || fail "not claimed"
-        job.payload(SendMail).to.should eq "john@example.com"
+        {info.kind, info.priority, info.max_attempts, info.key}.should eq({"send_mail", 9, 2, nil})
+        info.payload.should eq JSON.parse(%({"to":"john@example.com","urgent":true}))
       end
     end
   end
 
-  it "enqueues a typed job with its type's key, unless another is given" do
+  it "enqueues with its key: one active job per key" do
     with_db do |db|
       db.using_connection do |connection|
         queue = Jobs::Queue.new
-        Greet.new("John").job_key.should be_nil
-        Greet.job_unique.should eq Jobs::Unique::WhileActive
-        first = queue.enqueue(connection, SyncUser.new(1), NOW) || fail "not added"
-        info = queue.find(connection, first) || fail "not found"
-        {info.key, info.unique}.should eq({"sync:user:1", Jobs::Unique::WhileActive})
-        queue.enqueue(connection, SyncUser.new(1), NOW).should be_nil
-        queue.enqueue(connection, SyncUser.new(2), NOW).should_not be_nil
-        queue.enqueue(connection, SyncUser.new(1), NOW, key: "other").should_not be_nil
-        queue.enqueue(connection, SyncUser.new(1), NOW, key: nil).should_not be_nil
-
-        job = queue.claim(connection, NOW, 1.minute, [SyncUser.job_kind]) || fail "not claimed"
-        job.id.should eq first
-        queue.succeed(connection, job, NOW).should be_true
-        queue.enqueue(connection, SyncUser.new(1), NOW).should_not be_nil
+        first = queue.enqueue(connection, SyncUser.new(1)) || fail "not added"
+        queue.find(connection, first).try(&.key).should eq "sync:user:1"
+        queue.enqueue(connection, SyncUser.new(1)).should be_nil
+        queue.enqueue(connection, SyncUser.new(2)).should_not be_nil
       end
     end
   end
 
-  it "schedules a typed job by time, not with its type's key" do
+  it "runs with its payload and the job" do
     with_db do |db|
-      db.using_connection do |connection|
-        queue = Jobs::Queue.new
-        queue.schedule(connection, "sync", Jobs::Interval.new(1.hour), SyncUser.new(1), NOW)
-        queue.tick(connection, "sync", NOW, NOW).should_not be_nil
-        queue.tick(connection, "sync", NOW + 1.hour, NOW).should_not be_nil
-      end
-      db.query_all("SELECT key FROM jobs ORDER BY id", as: String)
-        .should eq ["schedule:sync:#{NOW.to_unix}", "schedule:sync:#{(NOW + 1.hour).to_unix}"]
-    end
-  end
-
-  it "runs a typed job with its payload" do
-    with_db do |db|
-      seen = Channel({String, Int64}).new(1)
+      seen = Channel({String, Int64, Int32}).new(1)
       id = db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Greet.new("John")) } || fail "not added"
-      runner = runner(db).handle(Greet) { |greet, job| seen.send({greet.name, job.id}) }
+      runner = runner(db).handle(Greet) { |greet, job| seen.send({greet.name, job.id, job.attempt}) }
       runner.kinds.should eq ["Greet"]
-      runner.start
-      begin
-        seen.receive.should eq({"John", id})
-        eventually { row(db, id).status == "succeeded" }
-      ensure
-        runner.stop(5.seconds)
-      end
+      runner.drain.should eq 1
+      seen.receive.should eq({"John", id, 1})
+      row(db, id).status.should eq "succeeded"
+    end
+  end
+
+  it "fails with its type's backoff" do
+    with_db do |db|
+      queue = Jobs::Queue.new(clock: -> { NOW })
+      id = db.using_connection { |connection| queue.enqueue(connection, SendMail.new("a")) } || fail "not added"
+      runner(db, queue).handle(SendMail) { raise "boom" }.drain.should eq 1
+      failed = row(db, id)
+      {failed.status, failed.run_at}.should eq({"scheduled", Jobs.format_time(NOW + 1.hour)})
     end
   end
 
   it "discards a job whose payload isn't of the type" do
     with_db do |db|
-      id = db.using_connection do |connection|
-        Jobs::Queue.new.enqueue(connection, "Greet", payload({"nom" => JSON::Any.new("John")}), max_attempts: 5)
-      end || fail "not added"
-      runner = runner(db).handle(Greet) { fail "ran" }
-      runner.start
-      begin
-        eventually { row(db, id).status == "dead" }
-      ensure
-        runner.stop(5.seconds)
-      end
+      stamp = Jobs.format_time(Time.utc)
+      db.exec <<-SQL, stamp, stamp, stamp
+        INSERT INTO jobs (kind, payload, status, priority, run_at, max_attempts, created_at, updated_at)
+        VALUES ('Greet', jsonb('{"nom":"John"}'), 'queued', 0, ?, 5, ?, ?)
+        SQL
+      id = db.scalar("SELECT max(id) FROM jobs").as(Int64)
+      runner(db).handle(Greet) { fail "ran" }.drain.should eq 1
       dead = row(db, id)
-      dead.attempts.should eq 1
+      {dead.status, dead.attempts}.should eq({"dead", 1})
       (dead.last_error || "").should start_with "the payload isn't a Greet"
     end
   end
 
-  it "is scheduled with its type's defaults" do
+  it "is scheduled with its type's settings" do
     with_db do |db|
       db.using_connection do |connection|
         queue = Jobs::Queue.new
-        queue.schedule(connection, "mail", Jobs::Interval.new(1.hour), SendMail.new("ops@example.com"), NOW)
+        queue.schedule(connection, "mail", Jobs::Interval.new(1.hour), SendMail.new("ops@example.com"))
         stored = queue.find_schedule(connection, "mail") || fail "not stored"
-        {stored.kind, stored.priority, stored.max_attempts}.should eq({"mail", 7, 2})
-        queue.tick(connection, stored, NOW, NOW).should_not be_nil
+        {stored.kind, stored.priority, stored.max_attempts, stored.key}.should eq({"send_mail", 1, 2, nil})
+        stored.payload.should eq JSON.parse(%({"to":"ops@example.com","urgent":false}))
+        queue.schedule(connection, "sync", Jobs::Interval.new(1.hour), SyncUser.new(1))
+        queue.find_schedule(connection, "sync").try(&.key).should eq "sync:user:1"
       end
-      db.query_one("SELECT json(payload) FROM jobs", as: String).should eq %({"to":"ops@example.com"})
+    end
+  end
+
+  it "has one handler per kind" do
+    with_db do |db|
+      runner = runner(db).handle(Greet) { }
+      expect_raises(ArgumentError) { runner.handle(Greet) { } }
     end
   end
 end
