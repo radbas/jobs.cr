@@ -19,15 +19,25 @@ ensure
 end
 
 # A row of the jobs table.
-record Row, status : String, attempts : Int32, run_at : String, lease_until : String?, last_error : String?,
+record Row,
+  status : String,
+  attempts : Int32,
+  run_at : String,
+  lease_until : String?,
+  last_error : String?,
   finished_at : String?
 
 def row(db : DB::Database, id : Int64) : Row
-  db.query_one(<<-SQL, id) do |result_set|
-    SELECT status, attempts, run_at, lease_until, last_error, finished_at FROM jobs WHERE id = ?
-    SQL
-    Row.new(result_set.read(String), result_set.read(Int64).to_i32, result_set.read(String),
-      result_set.read(String?), result_set.read(String?), result_set.read(String?))
+  sql = "SELECT status, attempts, run_at, lease_until, last_error, finished_at FROM jobs WHERE id = ?"
+  db.query_one(sql, id) do |result_set|
+    Row.new(
+      result_set.read(String),
+      result_set.read(Int64).to_i32,
+      result_set.read(String),
+      result_set.read(String?),
+      result_set.read(String?),
+      result_set.read(String?),
+    )
   end
 end
 

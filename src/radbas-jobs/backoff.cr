@@ -7,8 +7,12 @@ struct Radbas::Jobs::Backoff
 
   # *random* is for specs; by default the jitter comes from `Random::Secure`, which is safe to
   # share between threads.
-  def initialize(@base : Time::Span = 10.seconds, @cap : Time::Span = 1.hour, @jitter : Float64 = 0.2,
-                 @random : Random? = nil)
+  def initialize(
+    @base : Time::Span = 10.seconds,
+    @cap : Time::Span = 1.hour,
+    @jitter : Float64 = 0.2,
+    @random : Random? = nil,
+  )
     raise ArgumentError.new("jitter must be between 0 and 1") unless 0 <= @jitter <= 1
   end
 

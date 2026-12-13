@@ -6,8 +6,13 @@ private def enqueue(db, kind = "mail", max_attempts = 5) : Int64
   end
 end
 
-private def runner(db, workers = 2, lease = 1.minute, poll = 10.milliseconds,
-                   backoff = Jobs::Backoff.new(1.millisecond, 1.millisecond)) : Jobs::Runner
+private def runner(
+  db,
+  workers = 2,
+  lease = 1.minute,
+  poll = 10.milliseconds,
+  backoff = Jobs::Backoff.new(1.millisecond, 1.millisecond),
+) : Jobs::Runner
   Jobs::Runner.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new(backoff: backoff), workers, lease, poll)
 end
 

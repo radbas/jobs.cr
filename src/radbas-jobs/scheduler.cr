@@ -28,15 +28,25 @@ class Radbas::Jobs::Scheduler
   @started = false
 
   # After an error, the scheduler tries again after *retry*. *clock* is for specs.
-  def initialize(@connector : Connector, @queue : Queue, @log : ::Log = Jobs::Log,
-                 @clock : Proc(Time) = -> { Time.utc }, @retry : Time::Span = 10.seconds)
+  def initialize(
+    @connector : Connector,
+    @queue : Queue,
+    @log : ::Log = Jobs::Log,
+    @clock : Proc(Time) = -> { Time.utc },
+    @retry : Time::Span = 10.seconds,
+  )
   end
 
   # Enqueues a job of *kind* with *payload* at every time of *schedule*. *name* identifies the
   # entry in the jobs' keys, so it must be unique and stay the same across restarts.
-  def every(name : String, schedule : Schedule, kind : String,
-            payload : JSON::Any = JSON::Any.new({} of String => JSON::Any), priority : Int32 = 0,
-            max_attempts : Int32 = 5) : self
+  def every(
+    name : String,
+    schedule : Schedule,
+    kind : String,
+    payload : JSON::Any = JSON::Any.new({} of String => JSON::Any),
+    priority : Int32 = 0,
+    max_attempts : Int32 = 5,
+  ) : self
     raise ArgumentError.new("the scheduler was started already") if @started
     raise ArgumentError.new("an entry #{name.inspect} exists already") if @entries.any?(&.name.== name)
     raise ArgumentError.new("max_attempts must be positive") unless max_attempts > 0
@@ -45,8 +55,13 @@ class Radbas::Jobs::Scheduler
   end
 
   # Enqueues the typed job *payload* at every time of *schedule*, see `Payload`.
-  def every(name : String, schedule : Schedule, payload : Payload, priority : Int32 = payload.class.job_priority,
-            max_attempts : Int32 = payload.class.job_max_attempts) : self
+  def every(
+    name : String,
+    schedule : Schedule,
+    payload : Payload,
+    priority : Int32 = payload.class.job_priority,
+    max_attempts : Int32 = payload.class.job_max_attempts,
+  ) : self
     every(name, schedule, payload.class.job_kind, JSON.parse(payload.to_json), priority, max_attempts)
   end
 
@@ -56,8 +71,16 @@ class Radbas::Jobs::Scheduler
     entry = @entries.find(&.name.== name) || raise ArgumentError.new("no entry #{name.inspect}")
     id : Int64? = nil
     @connector.transaction do |connection|
-      id = @queue.enqueue(connection, entry.kind, entry.payload, @clock.call, at, entry.priority, entry.max_attempts,
-        key: "schedule:#{entry.name}:#{at.to_unix}")
+      id = @queue.enqueue(
+        connection,
+        entry.kind,
+        entry.payload,
+        @clock.call,
+        at,
+        entry.priority,
+        entry.max_attempts,
+        key: "schedule:#{entry.name}:#{at.to_unix}",
+      )
     end
     id
   end

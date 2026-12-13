@@ -8,8 +8,15 @@ private def queue : Jobs::Queue
 end
 
 private def enqueue(connection, kind = "mail", max_attempts = 5, key = nil, unique = Jobs::Unique::UntilPruned) : Int64
-  queue.enqueue(connection, kind, payload({"n" => JSON::Any.new(1)}), NOW, max_attempts: max_attempts, key: key,
-    unique: unique) || raise "duplicate key"
+  queue.enqueue(
+    connection,
+    kind,
+    payload({"n" => JSON::Any.new(1)}),
+    NOW,
+    max_attempts: max_attempts,
+    key: key,
+    unique: unique,
+  ) || raise "duplicate key"
 end
 
 private def claim(connection, now = NOW) : Jobs::Job
@@ -20,8 +27,17 @@ describe "Jobs::Queue management" do
   it "finds a job" do
     with_db do |db|
       db.using_connection do |connection|
-        id = queue.enqueue(connection, "mail", payload({"n" => JSON::Any.new(1)}), NOW, NOW + 1.minute, 3, 4, "k",
-          Jobs::Unique::WhileActive) || fail "not added"
+        id = queue.enqueue(
+          connection,
+          "mail",
+          payload({"n" => JSON::Any.new(1)}),
+          NOW,
+          NOW + 1.minute,
+          3,
+          4,
+          "k",
+          Jobs::Unique::WhileActive,
+        ) || fail "not added"
         info = queue.find(connection, id) || fail "not found"
         info.id.should eq id
         info.kind.should eq "mail"

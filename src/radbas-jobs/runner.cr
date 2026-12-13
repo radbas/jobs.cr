@@ -38,9 +38,16 @@ class Radbas::Jobs::Runner
 
   # The jobs run in *context*. Several runners, and the scheduler, may share one. *clock* is for
   # specs. Starting requires *workers* to be positive.
-  def initialize(@connector : Connector, @queue : Queue, @workers : Int32, @lease : Time::Span = 60.seconds,
-                 @poll : Time::Span = 1.second, @log : ::Log = Jobs::Log, @clock : Proc(Time) = -> { Time.utc },
-                 @context : Fiber::ExecutionContext? = nil)
+  def initialize(
+    @connector : Connector,
+    @queue : Queue,
+    @workers : Int32,
+    @lease : Time::Span = 60.seconds,
+    @poll : Time::Span = 1.second,
+    @log : ::Log = Jobs::Log,
+    @clock : Proc(Time) = -> { Time.utc },
+    @context : Fiber::ExecutionContext? = nil,
+  )
     raise ArgumentError.new("the lease must be positive") unless @lease.positive?
     raise ArgumentError.new("the poll interval must be positive") unless @poll.positive?
     # each worker has at most one free slot waiting, so sending never blocks
