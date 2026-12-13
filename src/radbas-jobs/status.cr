@@ -64,5 +64,27 @@ record Radbas::Jobs::JobInfo,
   end
 end
 
+# A stored schedule, a job template, see `Queue#schedule`.
+#
+# *spec* is the stored form of its `Schedule`. Its job is due next at *next_at*; *last_at* is the
+# last time a job of it was enqueued for, `nil` if none was.
+record Radbas::Jobs::ScheduleInfo,
+  name : String,
+  spec : String,
+  kind : String,
+  raw_payload : String,
+  priority : Int32,
+  max_attempts : Int32,
+  catch_up : Bool,
+  next_at : Time,
+  last_at : Time?,
+  created_at : Time,
+  updated_at : Time do
+  # The payload, parsed.
+  def payload : JSON::Any
+    JSON.parse(raw_payload)
+  end
+end
+
 # How many jobs of *kind* have *status*, see `Queue#counts`.
 record Radbas::Jobs::Count, kind : String, status : Status, count : Int64

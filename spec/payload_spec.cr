@@ -107,10 +107,12 @@ describe Jobs::Payload do
 
   it "schedules a typed job by time, not with its type's key" do
     with_db do |db|
-      scheduler = Jobs::Scheduler.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new)
-      scheduler.every("sync", Jobs::Interval.new(1.hour), SyncUser.new(1))
-      scheduler.tick("sync", NOW).should_not be_nil
-      scheduler.tick("sync", NOW + 1.hour).should_not be_nil
+      db.using_connection do |connection|
+        queue = Jobs::Queue.new
+        queue.schedule(connection, "sync", Jobs::Interval.new(1.hour), SyncUser.new(1), NOW)
+        queue.tick(connection, "sync", NOW, NOW).should_not be_nil
+        queue.tick(connection, "sync", NOW + 1.hour, NOW).should_not be_nil
+      end
       db.query_all("SELECT key FROM jobs ORDER BY id", as: String)
         .should eq ["schedule:sync:#{NOW.to_unix}", "schedule:sync:#{(NOW + 1.hour).to_unix}"]
     end
@@ -152,11 +154,13 @@ describe Jobs::Payload do
 
   it "is scheduled with its type's defaults" do
     with_db do |db|
-      scheduler = Jobs::Scheduler.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new)
-      scheduler.every("mail", Jobs::Interval.new(1.hour), SendMail.new("ops@example.com"))
-      entry = scheduler.entries.first
-      {entry.kind, entry.priority, entry.max_attempts}.should eq({"mail", 7, 2})
-      scheduler.tick("mail", NOW).should_not be_nil
+      db.using_connection do |connection|
+        queue = Jobs::Queue.new
+        queue.schedule(connection, "mail", Jobs::Interval.new(1.hour), SendMail.new("ops@example.com"), NOW)
+        stored = queue.find_schedule(connection, "mail") || fail "not stored"
+        {stored.kind, stored.priority, stored.max_attempts}.should eq({"mail", 7, 2})
+        queue.tick(connection, stored, NOW, NOW).should_not be_nil
+      end
       db.query_one("SELECT json(payload) FROM jobs", as: String).should eq %({"to":"ops@example.com"})
     end
   end

@@ -26,6 +26,14 @@ describe Jobs::Queue do
     expect_raises(ArgumentError) { Jobs::Queue.new("Jobs") }
   end
 
+  it "creates the jobs and the schedules table" do
+    with_db do |db|
+      sql = "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'jobs%' ORDER BY name"
+      db.query_all(sql, as: String).should eq ["jobs", "jobs_schedules"]
+    end
+    Jobs::Schema.sql("other_jobs").should contain "CREATE TABLE other_jobs_schedules (\n"
+  end
+
   it "claims by priority, then run_at, then id" do
     with_db do |db|
       late = enqueue(db, run_at: NOW - 1.minute)
@@ -287,6 +295,108 @@ describe "Jobs::Queue keys" do
         queue.succeed(connection, job, NOW).should be_true
         queue.enqueue(connection, "mail", payload, NOW, key: "k").should be_nil
         queue.enqueue(connection, "mail", payload, NOW, key: "k", unique: Jobs::Unique::WhileActive).should be_nil
+      end
+    end
+  end
+end
+
+private HOURLY = Jobs::Interval.new(1.hour)
+
+private def find_schedule(connection, name) : Jobs::ScheduleInfo
+  queue.find_schedule(connection, name) || fail "no schedule #{name}"
+end
+
+describe "Jobs::Queue schedules" do
+  it "stores a schedule, and keeps its next time while the schedule stays the same" do
+    with_db do |db|
+      db.using_connection do |connection|
+        queue.schedule(connection, "report", HOURLY, "report", payload({"n" => JSON::Any.new(1)}), NOW, priority: 3)
+        stored = find_schedule(connection, "report")
+        stored.spec.should eq "interval 3600 0"
+        stored.kind.should eq "report"
+        stored.payload.should eq JSON.parse(%({"n":1}))
+        stored.priority.should eq 3
+        stored.max_attempts.should eq 5
+        stored.catch_up.should be_false
+        stored.next_at.should eq Time.utc(2026, 12, 1, 10)
+        stored.last_at.should be_nil
+        stored.created_at.should eq NOW
+
+        # the same schedule a day later, at the next start
+        later = NOW + 1.day
+        queue.schedule(connection, "report", HOURLY, "mail", payload, later, max_attempts: 2, catch_up: true)
+        kept = find_schedule(connection, "report")
+        kept.next_at.should eq stored.next_at
+        {kept.kind, kept.priority, kept.max_attempts, kept.catch_up}.should eq({"mail", 0, 2, true})
+        {kept.created_at, kept.updated_at}.should eq({NOW, later})
+
+        queue.schedule(connection, "report", Jobs::Interval.new(1.hour, 15.minutes), "mail", payload, later)
+        find_schedule(connection, "report").next_at.should eq later + 45.minutes
+
+        expect_raises(ArgumentError) { queue.schedule(connection, "x", HOURLY, "x", payload, NOW, max_attempts: 0) }
+      end
+    end
+  end
+
+  it "lists, finds and deletes schedules" do
+    with_db do |db|
+      db.using_connection do |connection|
+        queue.next_tick(connection).should be_nil
+        queue.schedule(connection, "b", HOURLY, "b", payload, NOW)
+        queue.schedule(connection, "a", Jobs::Interval.new(1.day), "a", payload, NOW)
+        queue.schedules(connection).map(&.name).should eq ["a", "b"]
+        queue.next_tick(connection).should eq Time.utc(2026, 12, 1, 10)
+
+        queue.unschedule(connection, "b").should be_true
+        queue.unschedule(connection, "b").should be_false
+        queue.find_schedule(connection, "b").should be_nil
+        queue.next_tick(connection).should eq Time.utc(2026, 12, 2)
+      end
+    end
+  end
+
+  it "tells which schedules are due, the earliest first" do
+    with_db do |db|
+      db.using_connection do |connection|
+        queue.schedule(connection, "daily", Jobs::Interval.new(1.day), "daily", payload, NOW)
+        queue.schedule(connection, "hourly", HOURLY, "hourly", payload, NOW)
+        queue.schedule(connection, "minutely", Jobs::Interval.new(1.minute), "minutely", payload, NOW)
+        queue.due_schedules(connection, NOW).should be_empty
+        queue.due_schedules(connection, NOW + 30.minutes).map(&.name).should eq ["minutely", "hourly"]
+      end
+    end
+  end
+
+  it "advances a schedule only from its next time" do
+    with_db do |db|
+      db.using_connection do |connection|
+        queue.schedule(connection, "report", HOURLY, "report", payload, NOW)
+        at = find_schedule(connection, "report").next_at
+        queue.advance(connection, "report", at, at + 1.hour, at).should be_true
+        queue.advance(connection, "report", at, at + 1.hour, at).should be_false
+        queue.advance(connection, "missing", at, at + 1.hour).should be_false
+
+        queue.advance(connection, "report", at + 1.hour, at + 2.hours).should be_true
+        advanced = find_schedule(connection, "report")
+        {advanced.next_at, advanced.last_at}.should eq({at + 2.hours, at})
+      end
+    end
+  end
+
+  it "enqueues a time of a schedule once, and leaves its next time" do
+    with_db do |db|
+      db.using_connection do |connection|
+        queue.schedule(connection, "report", HOURLY, "report", payload({"n" => JSON::Any.new(1)}), NOW, priority: 2)
+        at = Time.utc(2026, 1, 1, 10)
+        id = queue.tick(connection, "report", at, NOW) || fail "not enqueued"
+        queue.tick(connection, find_schedule(connection, "report"), at, NOW).should be_nil
+        queue.tick(connection, "report", at + 1.hour, NOW).should_not be_nil
+
+        job = queue.find(connection, id) || fail "not found"
+        {job.kind, job.priority, job.run_at, job.key}.should eq({"report", 2, at, "schedule:report:#{at.to_unix}"})
+        job.payload.should eq JSON.parse(%({"n":1}))
+        find_schedule(connection, "report").next_at.should eq Time.utc(2026, 12, 1, 10)
+        expect_raises(ArgumentError) { queue.tick(connection, "missing", at, NOW) }
       end
     end
   end

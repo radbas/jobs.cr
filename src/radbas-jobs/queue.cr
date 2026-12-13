@@ -1,4 +1,4 @@
-# The jobs table, read and written on a connection the caller hands in.
+# The jobs table and its schedules table, read and written on a connection the caller hands in.
 #
 # No method starts a transaction: each runs inside the caller's, so a job can be enqueued in the
 # same transaction as the write that causes it. Writes need a write transaction; in SQLite, start
@@ -8,6 +8,9 @@
 # In between it may be `failed`: an attempt failed and a retry is scheduled at `run_at`. A job
 # whose lease expired, e.g. because its worker crashed, is claimed again, or is `dead` if that was
 # its last attempt. A job cancelled before it ran is `cancelled`. See `Status`.
+#
+# A schedule is a stored job template: a `Scheduler` enqueues its job at every time of its
+# `Schedule`. See `#schedule`.
 class Radbas::Jobs::Queue
   getter table : String
   getter backoff : Backoff
@@ -16,8 +19,13 @@ class Radbas::Jobs::Queue
   private INFO_COLUMNS = "id, kind, json(payload), status, priority, run_at, attempts, max_attempts, lease_until, " \
                          "key, key_scope, last_error, created_at, updated_at, finished_at"
 
+  # The columns `read_schedule` reads.
+  private SCHEDULE_COLUMNS = "name, schedule, kind, json(payload), priority, max_attempts, catch_up, next_at, last_at, " \
+                             "created_at, updated_at"
+
   def initialize(@table : String = "jobs", @backoff : Backoff = Backoff.new)
     Jobs.check_table(@table)
+    @schedules = "#{@table}_schedules"
   end
 
   # Adds a job of *kind* with *payload*, due at *run_at*. Jobs run by *priority*, highest first,
@@ -237,6 +245,124 @@ class Radbas::Jobs::Queue
     connection.exec(sql, stamp, stamp, id).rows_affected == 1
   end
 
+  # Stores the schedule *name*: a job of *kind* with *payload* at every time of *schedule*, which
+  # a `Scheduler` enqueues. *name* is in the jobs' keys, `schedule:<name>:<Unix time>`.
+  #
+  # Adds the schedule, or replaces the one with the same name. Its next time is the first of
+  # *schedule* after *now*, unless *schedule* is the same as before: then it stays, so storing the
+  # same schedule at every start moves nothing.
+  #
+  # A time the scheduler missed by more than its grace, e.g. while no process ran, is skipped. With
+  # *catch_up*, the first missed time is enqueued late instead, once.
+  def schedule(
+    connection : DB::Connection,
+    name : String,
+    schedule : Schedule,
+    kind : String,
+    payload : JSON::Any = JSON::Any.new({} of String => JSON::Any),
+    now : Time = Time.utc,
+    priority : Int32 = 0,
+    max_attempts : Int32 = 5,
+    catch_up : Bool = false,
+  ) : Nil
+    store_schedule(connection, name, schedule, kind, payload.to_json, now, priority, max_attempts, catch_up)
+  end
+
+  # Stores the schedule *name* of a typed job, see `Payload`. Its type sets the kind and the
+  # defaults; the key is the schedule's.
+  def schedule(
+    connection : DB::Connection,
+    name : String,
+    schedule : Schedule,
+    payload : Payload,
+    now : Time = Time.utc,
+    priority : Int32 = payload.class.job_priority,
+    max_attempts : Int32 = payload.class.job_max_attempts,
+    catch_up : Bool = false,
+  ) : Nil
+    store_schedule(
+      connection,
+      name,
+      schedule,
+      payload.class.job_kind,
+      payload.to_json,
+      now,
+      priority,
+      max_attempts,
+      catch_up,
+    )
+  end
+
+  # Deletes the schedule *name*. `false` if there is none. Its enqueued jobs stay.
+  def unschedule(connection : DB::Connection, name : String) : Bool
+    connection.exec("DELETE FROM #{@schedules} WHERE name = ?", name).rows_affected == 1
+  end
+
+  # The schedule *name*, `nil` if there is none.
+  def find_schedule(connection : DB::Connection, name : String) : ScheduleInfo?
+    sql = "SELECT #{SCHEDULE_COLUMNS} FROM #{@schedules} WHERE name = ?"
+    connection.query_one?(sql, name, &->read_schedule(DB::ResultSet))
+  end
+
+  # All schedules, by name.
+  def schedules(connection : DB::Connection) : Array(ScheduleInfo)
+    sql = "SELECT #{SCHEDULE_COLUMNS} FROM #{@schedules} ORDER BY name"
+    connection.query_all(sql, &->read_schedule(DB::ResultSet))
+  end
+
+  # When the next schedule is due, `nil` if there are none. Only reads.
+  def next_tick(connection : DB::Connection) : Time?
+    due = connection.scalar("SELECT min(next_at) FROM #{@schedules}")
+    due.as?(String).try { |value| Jobs.parse_time(value) }
+  end
+
+  # The schedules whose next time has come by *now*, the earliest first.
+  def due_schedules(connection : DB::Connection, now : Time) : Array(ScheduleInfo)
+    sql = "SELECT #{SCHEDULE_COLUMNS} FROM #{@schedules} WHERE next_at <= ? ORDER BY next_at, name"
+    connection.query_all(sql, Jobs.format_time(now), &->read_schedule(DB::ResultSet))
+  end
+
+  # Moves the next time of the schedule *name* from *at* to *next_at*, and records *last_at* as
+  # the last time enqueued unless it is `nil`. `false` means its next time isn't *at* anymore:
+  # another process handled that time, or the schedule changed.
+  def advance(
+    connection : DB::Connection,
+    name : String,
+    from at : Time,
+    to next_at : Time,
+    last_at : Time? = nil,
+  ) : Bool
+    sql = <<-SQL
+      UPDATE #{@schedules} SET next_at = ?, last_at = coalesce(?, last_at)
+      WHERE name = ? AND next_at = ?
+      SQL
+    args = [Jobs.format_time(next_at), last_at.try { |time| Jobs.format_time(time) }, name, Jobs.format_time(at)]
+    connection.exec(sql, args: args).rows_affected == 1
+  end
+
+  # Enqueues the job of *schedule* for the time *at*, with the key `schedule:<name>:<Unix time>`,
+  # and leaves its next time as it is, e.g. to run a time again by hand. Returns the job's id, or
+  # `nil` if that time was enqueued already and its job isn't pruned yet.
+  def tick(connection : DB::Connection, schedule : ScheduleInfo, at : Time, now : Time = Time.utc) : Int64?
+    insert(
+      connection,
+      schedule.kind,
+      schedule.raw_payload,
+      now,
+      at,
+      schedule.priority,
+      schedule.max_attempts,
+      "schedule:#{schedule.name}:#{at.to_unix}",
+      Unique::UntilPruned,
+    )
+  end
+
+  # :ditto:
+  def tick(connection : DB::Connection, name : String, at : Time, now : Time = Time.utc) : Int64?
+    schedule = find_schedule(connection, name) || raise ArgumentError.new("no schedule #{name.inspect}")
+    tick(connection, schedule, at, now)
+  end
+
   private def insert(
     connection : DB::Connection,
     kind : String,
@@ -259,6 +385,43 @@ class Radbas::Jobs::Queue
       SQL
     args = [kind, payload, priority, Jobs.format_time(run_at), max_attempts, key, unique.sql, stamp, stamp] of DB::Any
     connection.query_one?(sql, args: args, as: Int64)
+  end
+
+  private def store_schedule(
+    connection : DB::Connection,
+    name : String,
+    schedule : Schedule,
+    kind : String,
+    payload : String,
+    now : Time,
+    priority : Int32,
+    max_attempts : Int32,
+    catch_up : Bool,
+  ) : Nil
+    raise ArgumentError.new("max_attempts must be positive") unless max_attempts > 0
+    stamp = Jobs.format_time(now)
+    # the right-hand sides read the row as it was
+    sql = <<-SQL
+      INSERT INTO #{@schedules} (name, schedule, kind, payload, priority, max_attempts, catch_up, next_at, created_at, updated_at)
+      VALUES (?, ?, ?, jsonb(?), ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (name) DO UPDATE SET
+        next_at = CASE WHEN schedule = excluded.schedule THEN next_at ELSE excluded.next_at END,
+        schedule = excluded.schedule, kind = excluded.kind, payload = excluded.payload, priority = excluded.priority,
+        max_attempts = excluded.max_attempts, catch_up = excluded.catch_up, updated_at = excluded.updated_at
+      SQL
+    args = [
+      name,
+      schedule.spec,
+      kind,
+      payload,
+      priority,
+      max_attempts,
+      catch_up ? 1 : 0,
+      Jobs.format_time(schedule.next(now)),
+      stamp,
+      stamp,
+    ] of DB::Any
+    connection.exec(sql, args: args)
   end
 
   # Updates *job* with *set*, only while this claim holds the lease.
@@ -298,6 +461,22 @@ class Radbas::Jobs::Queue
       created_at: Jobs.parse_time(result_set.read(String)),
       updated_at: Jobs.parse_time(result_set.read(String)),
       finished_at: result_set.read(String?).try { |value| Jobs.parse_time(value) },
+    )
+  end
+
+  private def read_schedule(result_set : DB::ResultSet) : ScheduleInfo
+    ScheduleInfo.new(
+      name: result_set.read(String),
+      spec: result_set.read(String),
+      kind: result_set.read(String),
+      raw_payload: result_set.read(String),
+      priority: result_set.read(Int64).to_i32,
+      max_attempts: result_set.read(Int64).to_i32,
+      catch_up: result_set.read(Int64) == 1,
+      next_at: Jobs.parse_time(result_set.read(String)),
+      last_at: result_set.read(String?).try { |value| Jobs.parse_time(value) },
+      created_at: Jobs.parse_time(result_set.read(String)),
+      updated_at: Jobs.parse_time(result_set.read(String)),
     )
   end
 end

@@ -1,9 +1,9 @@
 # A typed job: a `JSON::Serializable` type that is its own payload.
 #
 # Its kind is the type's name, unless the type defines `self.job_kind`. `self.job_priority` and
-# `self.job_max_attempts` set the defaults of `Queue#enqueue` and `Scheduler#every` for it.
+# `self.job_max_attempts` set the defaults of `Queue#enqueue` and `Queue#schedule` for it.
 # `#job_key` and `self.job_unique` set the key `Queue#enqueue` gives the job by default, e.g. for
-# one pending job per user; the scheduler keys its jobs by time instead.
+# one pending job per user; scheduled jobs are keyed by their time instead.
 #
 # ```
 # struct SendMail

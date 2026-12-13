@@ -8,7 +8,7 @@ require "log"
 #
 # `Queue` is stateless SQL on a connection it is handed, so a job is enqueued in the caller's
 # transaction, together with the write that causes it. `Runner` claims and runs jobs with worker
-# fibers, and `Scheduler` enqueues jobs on a `Schedule`. Delivery is at least once.
+# fibers, and `Scheduler` enqueues the jobs of stored schedules. Delivery is at least once.
 module Radbas::Jobs
   VERSION = "0.1.0"
 

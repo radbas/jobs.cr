@@ -1,7 +1,22 @@
-# When a `Scheduler` enqueues a job.
+# When a `Scheduler` enqueues the job of a stored schedule, see `Queue#schedule`.
+#
+# A schedule is stored as its `#spec`, which `Schedule.parse` reads back. A schedule of your own
+# comes with a parser of its own, see `Scheduler.new`.
 module Radbas::Jobs::Schedule
   # The first time of the schedule after *time*, never *time* itself.
   abstract def next(after time : Time) : Time
+
+  # The stored form: its type, a space and its arguments, e.g. `"interval 3600 1020"`.
+  abstract def spec : String
+
+  # Reads a `#spec` back. Raises `ArgumentError` if it isn't one.
+  def self.parse(spec : String) : Schedule
+    type, _, arguments = spec.partition(' ')
+    case type
+    when "interval" then Interval.parse(arguments)
+    else                 raise ArgumentError.new("unknown schedule #{spec.inspect}")
+    end
+  end
 end
 
 # Every *every*, at the multiples of *every* since the Unix epoch in UTC, shifted by *offset*.
@@ -25,10 +40,24 @@ struct Radbas::Jobs::Interval
     end
   end
 
+  # Reads the arguments of `#spec`: *every* and *offset* in seconds, e.g. `"3600 1020"`.
+  def self.parse(arguments : String) : self
+    parts = arguments.split(' ').map(&.to_i64?)
+    if parts.size == 2 && (every = parts[0]) && (offset = parts[1])
+      return new(every.seconds, offset.seconds)
+    end
+    raise ArgumentError.new("invalid interval #{arguments.inspect}")
+  end
+
   def next(after time : Time) : Time
     every = @every.total_seconds.to_i64
     offset = @offset.total_seconds.to_i64
     slot = (time.to_unix - offset) // every + 1
     Time.unix(slot * every + offset)
+  end
+
+  # `"interval <every> <offset>"`, both in seconds.
+  def spec : String
+    "interval #{@every.total_seconds.to_i64} #{@offset.total_seconds.to_i64}"
   end
 end

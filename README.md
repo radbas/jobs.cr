@@ -55,9 +55,11 @@ connector.transaction do |connection|
 end
 runner.notify # look now instead of at the next poll
 
-# Enqueue a job at 17 minutes past every hour.
+# Enqueue a job at 17 minutes past every hour. Storing it at every start moves nothing.
+connector.transaction do |connection|
+  queue.schedule(connection, "cleanup", Radbas::Jobs::Interval.new(1.hour, 17.minutes), "cleanup")
+end
 scheduler = Radbas::Jobs::Scheduler.new(connector, queue)
-scheduler.every("cleanup", Radbas::Jobs::Interval.new(1.hour, 17.minutes), "cleanup")
 scheduler.start(runner.context)
 
 # On shutdown, stop enqueueing, then wait up to 25 seconds for running jobs.
@@ -71,9 +73,10 @@ runner.stop
 
 - `enqueue(connection, payload, run_at:, priority:, max_attempts:, key:, unique:)` adds a typed job and returns its id. `enqueue(connection, kind, payload, …)` does the same for a kind and a `JSON::Any`.
 - `claim`, `extend`, `succeed`, `fail`, `discard` and `snooze` are what the runner uses. `next_due` tells when the next job is due, with a read only.
-- `prune(connection, finished_before)` deletes the jobs that succeeded, are dead or cancelled. Call it now and then, e.g. from a scheduled job. Keep finished jobs for longer than your longest schedule interval: their keys keep a scheduled time from being enqueued twice.
+- `prune(connection, finished_before)` deletes the jobs that succeeded, are dead or cancelled. Call it now and then, e.g. from a scheduled job.
+- `schedule`, `unschedule` and the other schedule methods manage the stored schedules, see The scheduler.
 
-Its table is `jobs`. For another, pass the name to `Queue.new(table: "…")` and `Schema.create(connection, "…")`.
+Its tables are `jobs` and `jobs_schedules`. For others, pass the name to `Queue.new(table: "…")` and `Schema.create(connection, "…")`: the schedules table is the name with `_schedules`.
 
 A job is `queued`, `running` while a worker holds its lease, and ends `succeeded` or `dead`. In between it is `failed` when an attempt failed and a retry is scheduled: after 10 seconds, doubling up to an hour, ±20% (see `Backoff`). After `max_attempts` (default 5) it is `dead`, with the last error kept. A job cancelled before it ran is `cancelled`.
 
@@ -121,7 +124,7 @@ For at most one job per time window, put the window in the key, e.g. `"digest:us
 - `retry(connection, id)` runs a dead, failed or cancelled job again now, with at least one attempt left. It returns `false` if the job's `WhileActive` key is taken.
 - `cancel(connection, id)` cancels a queued or failed job. A running job can't be cancelled: its handler decides.
 
-`Schema.sql` is the DDL. If you manage your schema with migrations, copy it into one as it is. A later version that changes the table needs another migration.
+`Schema.sql` is the DDL of both tables. If you manage your schema with migrations, copy it into one as it is. A later version that changes the tables needs another migration.
 
 ### The runner
 
@@ -175,7 +178,17 @@ A handler that raises `Radbas::Jobs::Discard` ends the job `dead` at once, witho
 
 ### The scheduler
 
-`Scheduler#every(name, schedule, kind, payload)` enqueues a job at every time of a `Schedule`, and `every(name, schedule, payload)` a typed one. `Interval.new(every, offset)` is aligned to the Unix epoch in UTC, so all processes and restarts agree on its times. Each job gets the key `schedule:<name>:<Unix time>`, so a time is never enqueued twice, even by two processes. Times missed while no scheduler ran are skipped; `tick(name, at)` enqueues an entry's job for a time of your choice, e.g. to catch up on one. Your own `Schedule` only needs `next(after : Time) : Time`.
+A schedule is a row of `jobs_schedules`: a job template with a `Schedule` and the next time it is due. `Scheduler` enqueues its job at each time, and a `Runner` runs it. Since schedules are data, any process can add, change and delete them while the scheduler runs, in the same transaction as the write they belong to:
+
+- `schedule(connection, name, schedule, kind, payload = {}, priority:, max_attempts:, catch_up:)` adds the schedule *name*, or replaces it; `schedule(connection, name, schedule, payload, …)` does the same for a typed job. If the `Schedule` stays the same, so does the next time: storing your schedules at every start moves nothing. A new or changed one is next due at its first time from now.
+- `unschedule(connection, name)` deletes it. `schedules(connection)` and `find_schedule(connection, name)` return `ScheduleInfo`s, for an admin page.
+- `tick(connection, name, at)` enqueues the schedule's job for a time of your choice and leaves its next time as it is.
+
+`Interval.new(every, offset)` is aligned to the Unix epoch in UTC, so all processes and restarts agree on its times. A schedule is stored as its `spec`, e.g. `"interval 3600 1020"`, and read back with `Schedule.parse`. Your own `Schedule` needs `next(after : Time) : Time` and `spec : String`; pass a parser that reads it to `Scheduler.new(…, parse: ->(spec : String) : Radbas::Jobs::Schedule { … })`. A spec the scheduler can't read is logged and tried again after `retry` (default 10 seconds).
+
+The scheduler reads when the next schedule is due and sleeps until then, at most `poll` (default 1 second), so it sees new schedules soon. When one is due, it moves the schedule's next time on and enqueues the job, in one transaction, with the key `schedule:<name>:<Unix time>`. The move only succeeds from the time it read, so two processes never enqueue the same time twice, and since the next time is stored, a restart doesn't either, also after the job was pruned.
+
+A time missed by more than `grace` (default 1 minute), e.g. while no process ran, is skipped. With `catch_up: true` the schedule enqueues the first missed time instead, once. Either way it goes on with the first time from now.
 
 ### Connecting to your storage
 
