@@ -67,18 +67,18 @@ describe Jobs::Payload do
     with_db do |db|
       db.using_connection do |connection|
         queue = Jobs::Queue.new
-        id = queue.enqueue(connection, SendMail.new("ada@example.com"), NOW) || fail "not added"
+        id = queue.enqueue(connection, SendMail.new("john@example.com"), NOW) || fail "not added"
         info = queue.find(connection, id) || fail "not found"
         info.kind.should eq "mail"
         info.priority.should eq 7
         info.max_attempts.should eq 2
-        info.payload.should eq JSON.parse(%({"to":"ada@example.com"}))
+        info.payload.should eq JSON.parse(%({"to":"john@example.com"}))
 
         other = queue.enqueue(connection, SendMail.new("b"), NOW, priority: 1, max_attempts: 9) || fail "not added"
         queue.find(connection, other).try { |job| {job.priority, job.max_attempts} }.should eq({1, 9})
 
         job = queue.claim(connection, NOW, 1.minute, ["mail"]) || fail "not claimed"
-        job.payload(SendMail).to.should eq "ada@example.com"
+        job.payload(SendMail).to.should eq "john@example.com"
       end
     end
   end
@@ -87,7 +87,7 @@ describe Jobs::Payload do
     with_db do |db|
       db.using_connection do |connection|
         queue = Jobs::Queue.new
-        Greet.new("Ada").job_key.should be_nil
+        Greet.new("John").job_key.should be_nil
         Greet.job_unique.should eq Jobs::Unique::UntilPruned
         first = queue.enqueue(connection, SyncUser.new(1), NOW) || fail "not added"
         info = queue.find(connection, first) || fail "not found"
@@ -121,12 +121,12 @@ describe Jobs::Payload do
   it "runs a typed job with its payload" do
     with_db do |db|
       seen = Channel({String, Int64}).new(1)
-      id = db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Greet.new("Ada")) } || fail "not added"
+      id = db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Greet.new("John")) } || fail "not added"
       runner = runner(db).handle(Greet) { |greet, job| seen.send({greet.name, job.id}) }
       runner.kinds.should eq ["Greet"]
       runner.start
       begin
-        seen.receive.should eq({"Ada", id})
+        seen.receive.should eq({"John", id})
         eventually { row(db, id).status == "succeeded" }
       ensure
         runner.stop(5.seconds)
@@ -137,7 +137,7 @@ describe Jobs::Payload do
   it "discards a job whose payload isn't of the type" do
     with_db do |db|
       id = db.using_connection do |connection|
-        Jobs::Queue.new.enqueue(connection, "Greet", payload({"nom" => JSON::Any.new("Ada")}), max_attempts: 5)
+        Jobs::Queue.new.enqueue(connection, "Greet", payload({"nom" => JSON::Any.new("John")}), max_attempts: 5)
       end || fail "not added"
       runner = runner(db).handle(Greet) { fail "ran" }
       runner.start

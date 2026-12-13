@@ -274,13 +274,13 @@ describe Jobs::Runner do
   it "runs every job inside the around blocks, the first outermost" do
     with_db do |db|
       calls = Channel(String).new(10)
-      id = db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Greeting.new("Ada")) }
+      id = db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Greeting.new("John")) }
       runner = runner(db, workers: 1)
         .around { |job, _context, call| calls.send("outer #{job.kind}"); call.call; calls.send("outer done") }
         .around { |_job, _context, call| calls.send("inner"); call.call }
         .handle(Greeting) { |greeting| calls.send("hello #{greeting.name}") }
       running(runner) do
-        Array.new(4) { calls.receive }.should eq ["outer Greeting", "inner", "hello Ada", "outer done"]
+        Array.new(4) { calls.receive }.should eq ["outer Greeting", "inner", "hello John", "outer done"]
         eventually { row(db, id || fail "not added").status == "succeeded" }
       end
     end

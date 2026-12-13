@@ -51,7 +51,7 @@ runner.start
 # Enqueue a job, in a transaction of yours.
 connector.transaction do |connection|
   connection.exec "INSERT INTO orders (id) VALUES (?)", 42
-  queue.enqueue(connection, SendMail.new("ada@example.com"))
+  queue.enqueue(connection, SendMail.new("john@example.com"))
 end
 runner.notify # look now instead of at the next poll
 

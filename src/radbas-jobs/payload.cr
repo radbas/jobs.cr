@@ -20,7 +20,7 @@
 #   end
 # end
 #
-# queue.enqueue(connection, SendMail.new("ada@example.com"))
+# queue.enqueue(connection, SendMail.new("john@example.com"))
 # runner.handle(SendMail) { |mail| send_mail(mail.to) }
 # ```
 module Radbas::Jobs::Payload
