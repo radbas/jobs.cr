@@ -1,13 +1,13 @@
 # The state of a job in the table.
 #
-# A job is `Queued`, then `Running` while a worker holds its lease, and ends `Succeeded` or `Dead`.
-# In between it may be `Failed`: an attempt failed and a retry is scheduled. A job that was
-# cancelled before it ran is `Cancelled`.
+# A job is `Scheduled` until its `run_at` has come, then `Queued`, then `Running` while a worker
+# holds its lease, and ends `Succeeded`, `Dead` or `Cancelled`. A failed attempt that has a retry
+# left, or a snooze, makes it `Scheduled` again.
 enum Radbas::Jobs::Status
+  Scheduled
   Queued
   Running
   Succeeded
-  Failed
   Dead
   Cancelled
 
@@ -19,26 +19,6 @@ enum Radbas::Jobs::Status
   # :nodoc:
   def self.from_sql(value : String) : self
     parse(value)
-  end
-end
-
-# How long the key of a job keeps another job with the same key out, see `Queue#enqueue`.
-enum Radbas::Jobs::Unique
-  # Until the job is pruned, even after it ended: a job that runs once, ever. `Scheduler` keys work
-  # this way.
-  UntilPruned
-  # While the job is queued, failed or running, the default. Once it succeeded, is dead or
-  # cancelled, a job with the same key can be enqueued again: one pending job per key.
-  WhileActive
-
-  # The stored form.
-  def sql : String
-    until_pruned? ? "pruned" : "active"
-  end
-
-  # :nodoc:
-  def self.from_sql(value : String) : self
-    value == "active" ? WhileActive : UntilPruned
   end
 end
 
@@ -54,7 +34,6 @@ record Radbas::Jobs::JobInfo,
   max_attempts : Int32,
   lease_until : Time?,
   key : String?,
-  unique : Unique,
   last_error : String?,
   created_at : Time,
   updated_at : Time,
@@ -65,10 +44,11 @@ record Radbas::Jobs::JobInfo,
   end
 end
 
-# A stored schedule, a job template, see `Queue#schedule`.
+# A stored schedule, see `Queue#schedule`.
 #
 # *raw_schedule* is its `Schedule` as JSON. Its job is due next at *next_at*; *last_at* is the last
-# time a job of it was enqueued for, `nil` if none was.
+# time a job of it was enqueued for, `nil` if none was. *kind*, *raw_payload*, *priority*,
+# *max_attempts* and *key* are its job's, from the payload it was stored with.
 record Radbas::Jobs::ScheduleInfo,
   name : String,
   raw_schedule : String,
@@ -76,6 +56,7 @@ record Radbas::Jobs::ScheduleInfo,
   raw_payload : String,
   priority : Int32,
   max_attempts : Int32,
+  key : String?,
   catch_up : Bool,
   next_at : Time,
   last_at : Time?,
