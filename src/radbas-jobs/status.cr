@@ -67,11 +67,11 @@ end
 
 # A stored schedule, a job template, see `Queue#schedule`.
 #
-# *spec* is the stored form of its `Schedule`. Its job is due next at *next_at*; *last_at* is the
-# last time a job of it was enqueued for, `nil` if none was.
+# *raw_schedule* is its `Schedule` as JSON. Its job is due next at *next_at*; *last_at* is the last
+# time a job of it was enqueued for, `nil` if none was.
 record Radbas::Jobs::ScheduleInfo,
   name : String,
-  spec : String,
+  raw_schedule : String,
   kind : String,
   raw_payload : String,
   priority : Int32,
@@ -81,6 +81,11 @@ record Radbas::Jobs::ScheduleInfo,
   last_at : Time?,
   created_at : Time,
   updated_at : Time do
+  # The schedule, read back. Raises if this process can't read it, see `Scheduler`.
+  def schedule : Schedule
+    Schedule.from_json(raw_schedule)
+  end
+
   # The payload, parsed.
   def payload : JSON::Any
     JSON.parse(raw_payload)

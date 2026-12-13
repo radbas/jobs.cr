@@ -190,22 +190,23 @@ A schedule is a row of `jobs_schedules`: a job template with a `Schedule` and th
 - `unschedule(connection, name)` deletes it. `schedules(connection)` and `find_schedule(connection, name)` return `ScheduleInfo`s, for an admin page.
 - `tick(connection, name, at)` enqueues the schedule's job for a time of your choice and leaves its next time as it is.
 
-`Interval.new(every, offset)` is aligned to the Unix epoch in UTC, so all processes and restarts agree on its times. A schedule is stored as its `spec`, e.g. `"interval 3600 1020"`, and read back with `Schedule.parse`. Your own `Schedule` needs `next(after : Time) : Time` and `spec : String`. Pass a parser that reads it, and falls back to `Schedule.parse` for the others, to `Scheduler.new`:
+There are two kinds of `Schedule`:
+
+- `Interval.new(every, offset)` runs every *every*, aligned to the Unix epoch in UTC and shifted by *offset*, so all processes and restarts agree on its times: `Interval.new(1.hour, 17.minutes)` at 17 minutes past every hour.
+- `Calendar.new(at:, days:, weekdays:, months:, location:)` runs at the times of day *at*, as the clock in *location* (default UTC) shows them, on the days that are in *days* (of the month), *weekdays* and *months*. Each one that is given narrows the days; one left out allows any.
 
 ```crystal
-parse = ->(spec : String) : Radbas::Jobs::Schedule do
-  spec.starts_with?("cron ") ? Cron.parse(spec) : Radbas::Jobs::Schedule.parse(spec)
-end
-scheduler = Radbas::Jobs::Scheduler.new(connector, queue, parse: parse)
+berlin = Time::Location.load("Europe/Berlin")
+workdays = Time::DayOfWeek.values.first(5)
+Radbas::Jobs::Calendar.new(at: [9.hours, 17.hours + 30.minutes])               # daily at 09:00 and 17:30 UTC
+Radbas::Jobs::Calendar.new(at: [9.hours], weekdays: workdays, location: berlin) # at 09:00 in Berlin on workdays
+Radbas::Jobs::Calendar.new(at: (8.hours..18.hours).step(15.minutes))            # every 15 minutes from 08:00 to 18:00
+Radbas::Jobs::Calendar.new(at: [3.hours], days: [1], months: [1, 4, 7, 10])     # quarterly
 ```
 
-Your `Schedule` keeps a contract that `schedule` and the scheduler check:
+Where daylight saving time skips an hour, a `Calendar`'s times in it don't come that day; where it repeats one, they come twice, an hour apart, as two jobs. Pick times outside of the switch, or UTC, if that matters. A location other than UTC needs the time zone database on every host that runs a `Scheduler`.
 
-- `next` returns a time strictly later than the one it gets, in whole seconds: an earlier one would make the scheduler loop, and two times in one second would share a key.
-- `next` gets a time in UTC. A schedule in another zone converts it first, e.g. with `time.in(location)`: some cron libraries compute in the location of the time they are given.
-- `spec` is canonical: equal schedules have the same spec, since `schedule` compares specs to tell a change.
-
-Every process that runs a `Scheduler` needs the parser. A scheduler that can't read a spec, or whose `next` breaks the contract, logs it and leaves the schedule as it is, so one that can read it enqueues it on time; it tries again after `retry` (default 10 seconds).
+A schedule is stored as JSONB, e.g. `{"every":3600,"offset":1020,"type":"interval"}` or `{"at":[32400],"weekdays":["monday","friday"],"location":"Europe/Berlin","type":"calendar"}` (times in seconds), which `Schedule.from_json` reads back, so every process reads every schedule the same way. `ScheduleInfo#raw_schedule` is that JSON and `ScheduleInfo#schedule` reads it. For cron or a notation of your own, convert it to an `Interval` or a `Calendar` before you call `schedule`, which refuses a `Schedule` of another type. A scheduler that can't read a stored schedule, e.g. one a newer version stored, or one in a time zone it doesn't have, logs it and leaves the schedule as it is, so one that can read it enqueues it on time; it tries again after `retry` (default 10 seconds).
 
 The scheduler reads when the next schedule is due and sleeps until then, at most `poll` (default 1 second), so it sees new schedules soon. When one is due, it moves the schedule's next time on and enqueues the job, in one transaction of at most 100 schedules, with the key `schedule:<name>:<Unix time>`. The move only succeeds from the time it read, so two processes never enqueue the same time twice, and since the next time is stored, a restart doesn't either, also after the job was pruned.
 

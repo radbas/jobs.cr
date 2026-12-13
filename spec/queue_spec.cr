@@ -379,7 +379,8 @@ describe "Jobs::Queue schedules" do
       db.using_connection do |connection|
         queue.schedule(connection, "report", HOURLY, "report", payload({"n" => JSON::Any.new(1)}), NOW, priority: 3)
         stored = find_schedule(connection, "report")
-        stored.spec.should eq "interval 3600 0"
+        stored.raw_schedule.should eq %({"every":3600,"offset":0,"type":"interval"})
+        stored.schedule.should eq HOURLY
         stored.kind.should eq "report"
         stored.payload.should eq JSON.parse(%({"n":1}))
         stored.priority.should eq 3

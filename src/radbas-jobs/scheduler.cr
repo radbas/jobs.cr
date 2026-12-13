@@ -9,8 +9,9 @@
 # A time missed by more than *grace*, e.g. while no process ran, is skipped, unless the schedule
 # catches up: then the first missed time is enqueued, once. Either way the schedule goes on from now.
 #
-# A schedule this scheduler can't read, or whose `Schedule#next` breaks its contract, is logged and
-# left as it is until *retry* has passed: a process that can read it enqueues it on time.
+# A schedule it can't read, e.g. one a newer version stored or one in a time zone missing from the
+# host, is logged and left as it is until *retry* has passed: a process that can read it enqueues
+# it on time.
 #
 # ```
 # connector.transaction do |connection|
@@ -28,10 +29,8 @@ class Radbas::Jobs::Scheduler
   # the schedules it couldn't read, until when it leaves them alone; only its fiber uses it
   @unreadable = {} of String => Time
 
-  # After an error, the scheduler tries again after *retry*; a stored schedule that *parse* can't
-  # read is tried again then, too. *parse* reads the stored form of a schedule, see
-  # `Schedule#spec`: pass one of your own for schedules of your own, which falls back to
-  # `Schedule.parse` for the others. *clock* is for specs.
+  # After an error, the scheduler tries again after *retry*; a stored schedule it can't read is
+  # tried again then, too. *clock* is for specs.
   def initialize(
     @connector : Connector,
     @queue : Queue,
@@ -40,7 +39,6 @@ class Radbas::Jobs::Scheduler
     @retry : Time::Span = 10.seconds,
     @poll : Time::Span = 1.second,
     @grace : Time::Span = 1.minute,
-    @parse : Proc(String, Schedule) = ->(spec : String) : Schedule { Schedule.parse(spec) },
   )
     raise ArgumentError.new("the poll interval must be positive") unless @poll.positive?
     raise ArgumentError.new("the grace must not be negative") if @grace.negative?
@@ -85,7 +83,7 @@ class Radbas::Jobs::Scheduler
     return @poll unless due
     return {due - now, @poll}.min if due > now
     @connector.transaction do |connection|
-      @queue.due_schedules(connection, now, except).each { |schedule| fire(connection, schedule, now) }
+      @queue.due_schedules(connection, now, except).each { |info| fire(connection, info, now) }
     end
     Time::Span.zero
   end
@@ -96,24 +94,24 @@ class Radbas::Jobs::Scheduler
     due
   end
 
-  # Moves *schedule* past *now* and enqueues its job for its next time, unless that was missed. A
-  # schedule it can't read stays as it is, and is left alone until *retry* has passed.
-  private def fire(connection : DB::Connection, schedule : ScheduleInfo, now : Time) : Nil
-    at = schedule.next_at
+  # Moves the schedule *info* past *now* and enqueues its job for its next time, unless that was
+  # missed. A schedule it can't read stays as it is, and is left alone until *retry* has passed.
+  private def fire(connection : DB::Connection, info : ScheduleInfo, now : Time) : Nil
+    at = info.next_at
     next_at = begin
-      Schedule.next!(@parse.call(schedule.spec), {at, now}.max)
+      Schedule.next!(info.schedule, {at, now}.max)
     rescue exception
-      @log.error(exception: exception) { "could not read the schedule #{schedule.name}: #{schedule.spec}" }
-      @unreadable[schedule.name] = now + @retry
+      @log.error(exception: exception) { "could not read the schedule #{info.name}: #{info.raw_schedule}" }
+      @unreadable[info.name] = now + @retry
       return
     end
-    on_time = schedule.catch_up || now - at <= @grace
-    return unless @queue.advance(connection, schedule.name, at, next_at, on_time ? at : nil)
+    on_time = info.catch_up || now - at <= @grace
+    return unless @queue.advance(connection, info.name, at, next_at, on_time ? at : nil)
     if on_time
-      id = @queue.tick(connection, schedule, at, now)
-      @log.debug { "enqueued job #{id} of the schedule #{schedule.name} for #{at}" } if id
+      id = @queue.tick(connection, info, at, now)
+      @log.debug { "enqueued job #{id} of the schedule #{info.name} for #{at}" } if id
     else
-      @log.info { "skipped the missed time #{at} of the schedule #{schedule.name}" }
+      @log.info { "skipped the missed time #{at} of the schedule #{info.name}" }
     end
   end
 

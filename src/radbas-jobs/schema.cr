@@ -30,7 +30,7 @@ module Radbas::Jobs::Schema
     create_schedules = <<-SQL
       CREATE TABLE #{schedules} (
         name TEXT PRIMARY KEY,
-        schedule TEXT NOT NULL,
+        schedule BLOB NOT NULL CHECK (json_valid(schedule, 8)),
         kind TEXT NOT NULL,
         payload BLOB NOT NULL CHECK (json_valid(payload, 8)),
         priority INTEGER NOT NULL,

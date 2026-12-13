@@ -20,7 +20,7 @@ class Radbas::Jobs::Queue
                          "key, key_scope, last_error, created_at, updated_at, finished_at"
 
   # The columns `read_schedule` reads.
-  private SCHEDULE_COLUMNS = "name, schedule, kind, json(payload), priority, max_attempts, catch_up, next_at, last_at, " \
+  private SCHEDULE_COLUMNS = "name, json(schedule), kind, json(payload), priority, max_attempts, catch_up, next_at, last_at, " \
                              "created_at, updated_at"
 
   def initialize(@table : String = "jobs", @backoff : Backoff = Backoff.new)
@@ -223,7 +223,8 @@ class Radbas::Jobs::Queue
   end
 
   # Stores the schedule *name*: a job of *kind* with *payload* at every time of *schedule*, which
-  # a `Scheduler` enqueues. *name* is in the jobs' keys, `schedule:<name>:<Unix time>`.
+  # a `Scheduler` enqueues. *name* is in the jobs' keys, `schedule:<name>:<Unix time>`. Raises
+  # `ArgumentError` for a *schedule* that `Schedule.from_json` doesn't read back as it is.
   #
   # Adds the schedule, or replaces the one with the same name. Its next time is the first of
   # *schedule* after *now*, unless *schedule* is the same as before: then it stays, so storing the
@@ -393,11 +394,15 @@ class Radbas::Jobs::Queue
     catch_up : Bool,
   ) : Nil
     raise ArgumentError.new("max_attempts must be positive") unless max_attempts > 0
+    json = schedule.to_json
+    unless (Schedule.from_json(json) rescue nil) == schedule
+      raise ArgumentError.new("the schedule #{json} doesn't read back as it is")
+    end
     stamp = Jobs.format_time(now)
     # the right-hand sides read the row as it was
     sql = <<-SQL
       INSERT INTO #{@schedules} (name, schedule, kind, payload, priority, max_attempts, catch_up, next_at, created_at, updated_at)
-      VALUES (?, ?, ?, jsonb(?), ?, ?, ?, ?, ?, ?)
+      VALUES (?, jsonb(?), ?, jsonb(?), ?, ?, ?, ?, ?, ?)
       ON CONFLICT (name) DO UPDATE SET
         next_at = CASE WHEN schedule = excluded.schedule THEN next_at ELSE excluded.next_at END,
         schedule = excluded.schedule, kind = excluded.kind, payload = excluded.payload, priority = excluded.priority,
@@ -405,7 +410,7 @@ class Radbas::Jobs::Queue
       SQL
     args = [
       name,
-      schedule.spec,
+      json,
       kind,
       payload,
       priority,
@@ -523,7 +528,7 @@ class Radbas::Jobs::Queue
   private def read_schedule(result_set : DB::ResultSet) : ScheduleInfo
     ScheduleInfo.new(
       name: result_set.read(String),
-      spec: result_set.read(String),
+      raw_schedule: result_set.read(String),
       kind: result_set.read(String),
       raw_payload: result_set.read(String),
       priority: result_set.read(Int64).to_i32,
