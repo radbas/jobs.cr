@@ -6,9 +6,11 @@ require "log"
 # A durable job queue in SQLite. Only SQLite: crystal-db provides the connection API, the SQL is
 # SQLite's.
 #
-# `Queue` is stateless SQL on a connection it is handed, so a job is enqueued in the caller's
-# transaction, together with the write that causes it. `Runner` claims and runs jobs with worker
-# fibers, and `Scheduler` enqueues the jobs of stored schedules. Delivery is at least once.
+# A job is a `Payload` type. `Queue` is stateless SQL on a connection it is handed, so a job is
+# enqueued in the caller's transaction, together with the write that causes it. `Runner` claims
+# and runs jobs with worker fibers, and `Scheduler` handles time: it enqueues the jobs of stored
+# schedules and deletes finished jobs. `Connector` hands them connections. Delivery is at least
+# once.
 module Radbas::Jobs
   VERSION = "0.1.0"
 
@@ -20,6 +22,12 @@ module Radbas::Jobs
   # :nodoc:
   def self.format_time(time : Time) : String
     time.to_utc.to_s(TIME_FORMAT)
+  end
+
+  # :nodoc:
+  # *time* in the precision of `TIME_FORMAT`, so comparing it agrees with comparing its stored form.
+  def self.truncate_time(time : Time) : Time
+    Time.unix_ms(time.to_unix_ms)
   end
 
   # :nodoc:
