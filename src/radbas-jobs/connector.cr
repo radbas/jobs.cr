@@ -5,47 +5,29 @@
 module Radbas::Jobs::Connector
   # Yields a connection inside a write transaction, which commits when the block returns and
   # rolls back when it raises.
-  abstract def transaction(& : DB::Connection ->) : Nil
+  abstract def transaction(& : Radbas::SQLite::Connection ->) : Nil
 
   # Yields a connection inside a read transaction, or one that only reads.
-  abstract def read(& : DB::Connection ->) : Nil
+  abstract def read(& : Radbas::SQLite::Connection ->) : Nil
 end
 
-# The standalone `Connector` on a `DB::Database` of SQLite.
+# The `Connector` on a `Radbas::SQLite::Database`, which a host shares with the jobs: their writes
+# take the same lock as its own.
 #
-# Write transactions start with `BEGIN IMMEDIATE`: in WAL mode, a deferred transaction that reads
-# and then writes fails with `SQLITE_BUSY` at once, and `busy_timeout` doesn't help. Writes of this
-# process take a fiber-aware lock first, so a writer waiting in SQLite's busy handler doesn't block
-# a thread that the lock holder needs.
+# The behavior is the database's: writes start with `BEGIN IMMEDIATE` after a fiber-aware lock,
+# reads run on its pool of read connections, and a call inside a transaction of the current fiber
+# joins it, see `Radbas::SQLite::Database`.
 class Radbas::Jobs::DatabaseConnector
   include Connector
 
-  def initialize(@database : DB::Database)
-    @write_lock = Mutex.new
+  def initialize(@database : Radbas::SQLite::Database)
   end
 
-  def transaction(& : DB::Connection ->) : Nil
-    @write_lock.synchronize do
-      @database.using_connection do |connection|
-        connection.exec "BEGIN IMMEDIATE"
-        begin
-          yield connection
-          connection.exec "COMMIT"
-        rescue exception
-          rollback(connection)
-          raise exception
-        end
-      end
-    end
+  def transaction(& : Radbas::SQLite::Connection ->) : Nil
+    @database.write { |transaction| yield transaction.connection }
   end
 
-  def read(& : DB::Connection ->) : Nil
-    @database.using_connection { |connection| yield connection }
-  end
-
-  # SQLite may have rolled back already, e.g. after `SQLITE_FULL`; the original error matters more.
-  private def rollback(connection : DB::Connection) : Nil
-    connection.exec "ROLLBACK"
-  rescue DB::Error
+  def read(& : Radbas::SQLite::Connection ->) : Nil
+    @database.read { |transaction| yield transaction.connection }
   end
 end

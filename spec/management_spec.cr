@@ -18,7 +18,8 @@ end
 describe "Jobs::Queue management" do
   it "finds a job" do
     with_db do |db|
-      db.using_connection do |connection|
+      db.write do |transaction|
+        connection = transaction.connection
         id = queue.enqueue(connection, Mail.new(1, priority: 3, max_attempts: 4, key: "k"), NOW + 1.minute) || fail "not added"
         info = queue.find(connection, id) || fail "not found"
         info.id.should eq id
@@ -42,7 +43,8 @@ describe "Jobs::Queue management" do
 
   it "lists jobs newest first, by status and kind, in pages" do
     with_db do |db|
-      db.using_connection do |connection|
+      db.write do |transaction|
+        connection = transaction.connection
         ids = [enqueue(connection), enqueue(connection, Report.new), enqueue(connection), enqueue(connection)]
         claim(connection)
         queue.list(connection).map(&.id).should eq ids.reverse
@@ -58,7 +60,8 @@ describe "Jobs::Queue management" do
 
   it "counts jobs by kind and status" do
     with_db do |db|
-      db.using_connection do |connection|
+      db.write do |transaction|
+        connection = transaction.connection
         enqueue(connection)
         enqueue(connection)
         enqueue(connection, Report.new)
@@ -74,7 +77,8 @@ describe "Jobs::Queue management" do
 
   it "retries a dead job with one more attempt" do
     with_db do |db|
-      db.using_connection do |connection|
+      db.write do |transaction|
+        connection = transaction.connection
         id = enqueue(connection, Mail.new(max_attempts: 1))
         queue.retry(connection, id).should be_false
         job = claim(connection)
@@ -98,7 +102,8 @@ describe "Jobs::Queue management" do
 
   it "runs a scheduled job now, keeping its attempts" do
     with_db do |db|
-      db.using_connection do |connection|
+      db.write do |transaction|
+        connection = transaction.connection
         id = enqueue(connection, Mail.new(max_attempts: 3))
         queue.fail(connection, claim(connection), "boom", 1.hour).should be_true
         queue.find(connection, id).try(&.status).should eq Jobs::Status::Scheduled
@@ -111,7 +116,8 @@ describe "Jobs::Queue management" do
 
   it "doesn't retry a job whose key an active job has" do
     with_db do |db|
-      db.using_connection do |connection|
+      db.write do |transaction|
+        connection = transaction.connection
         id = enqueue(connection, Mail.new(max_attempts: 1, key: "k"))
         queue.fail(connection, claim(connection), "boom", 1.minute).should be_true
         enqueue(connection, Mail.new(key: "k"))
@@ -123,7 +129,8 @@ describe "Jobs::Queue management" do
 
   it "cancels a job that didn't end, and prunes it" do
     with_db do |db|
-      db.using_connection do |connection|
+      db.write do |transaction|
+        connection = transaction.connection
         running = enqueue(connection)
         waiting = enqueue(connection)
         later = queue.enqueue(connection, Mail.new, NOW + 1.hour) || fail "not added"

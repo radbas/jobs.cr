@@ -65,7 +65,7 @@ class Radbas::Jobs::Job
   #   end
   # end
   # ```
-  def complete(connection : DB::Connection) : Nil
+  def complete(connection : Radbas::SQLite::Connection) : Nil
     raise Cancelled.new("the job's lease was lost") unless @queue.succeed(connection, self)
     @completed.set(true)
   end

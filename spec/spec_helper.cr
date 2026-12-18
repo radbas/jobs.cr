@@ -1,5 +1,4 @@
 require "spec"
-require "sqlite3"
 require "../src/radbas-jobs"
 
 alias Jobs = Radbas::Jobs
@@ -59,11 +58,10 @@ test_payload Mail, "mail"
 test_payload Report, "report"
 test_payload Other, "other"
 
-# A fresh in-memory database with the jobs table. One connection, since each would get its own
-# database.
+# A fresh in-memory database with the jobs table, on a single connection.
 def with_db(&)
-  db = DB.open("sqlite3::memory:?max_pool_size=1")
-  db.using_connection { |connection| Jobs::Schema.create(connection) }
+  db = Radbas::SQLite::Database.new(":memory:")
+  db.write { |transaction| Jobs::Schema.create(transaction.connection) }
   yield db
 ensure
   db.try &.close
@@ -78,17 +76,19 @@ record Row,
   last_error : String?,
   finished_at : String?
 
-def row(db : DB::Database, id : Int64) : Row
+def row(db : Radbas::SQLite::Database, id : Int64) : Row
   sql = "SELECT status, attempts, run_at, lease_until, last_error, finished_at FROM jobs WHERE id = ?"
-  db.query_one(sql, id) do |result_set|
-    Row.new(
-      result_set.read(String),
-      result_set.read(Int64).to_i32,
-      result_set.read(String),
-      result_set.read(String?),
-      result_set.read(String?),
-      result_set.read(String?),
-    )
+  db.read do |transaction|
+    transaction.query_one(sql, id) do |row|
+      Row.new(
+        row.read(String),
+        row.read(Int64).to_i32,
+        row.read(String),
+        row.read(String?),
+        row.read(String?),
+        row.read(String?),
+      )
+    end
   end
 end
 

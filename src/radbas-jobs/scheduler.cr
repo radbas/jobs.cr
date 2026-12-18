@@ -149,7 +149,7 @@ class Radbas::Jobs::Scheduler
   # Moves the schedule *info* past *now* and enqueues its job for its next time, unless that was
   # missed. Each schedule runs in a savepoint: one that fails is rolled back alone, logged, and
   # left alone until *retry* has passed. Returns whether it enqueued a job.
-  private def fire(connection : DB::Connection, info : ScheduleInfo, now : Time) : Bool
+  private def fire(connection : Radbas::SQLite::Connection, info : ScheduleInfo, now : Time) : Bool
     at = info.next_at
     on_time = info.catch_up || now - at <= @grace
     connection.exec "SAVEPOINT radbas_jobs_fire"

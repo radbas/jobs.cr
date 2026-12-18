@@ -69,7 +69,8 @@ describe Jobs::Payload do
 
   it "enqueues with its type's settings" do
     with_db do |db|
-      db.using_connection do |connection|
+      db.write do |transaction|
+        connection = transaction.connection
         queue = Jobs::Queue.new
         id = queue.enqueue(connection, SendMail.new("john@example.com", urgent: true)) || fail "not added"
         info = queue.find(connection, id) || fail "not found"
@@ -81,7 +82,8 @@ describe Jobs::Payload do
 
   it "enqueues with its key: one active job per key" do
     with_db do |db|
-      db.using_connection do |connection|
+      db.write do |transaction|
+        connection = transaction.connection
         queue = Jobs::Queue.new
         first = queue.enqueue(connection, SyncUser.new(1)) || fail "not added"
         queue.find(connection, first).try(&.key).should eq "sync:user:1"
@@ -94,7 +96,7 @@ describe Jobs::Payload do
   it "runs with its payload and the job" do
     with_db do |db|
       seen = Channel({String, Int64, Int32}).new(1)
-      id = db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Greet.new("John")) } || fail "not added"
+      id = db.write { |transaction| Jobs::Queue.new.enqueue(transaction.connection, Greet.new("John")) } || fail "not added"
       runner = runner(db).handle(Greet) { |greet, job| seen.send({greet.name, job.id, job.attempt}) }
       runner.kinds.should eq ["Greet"]
       runner.drain.should eq 1
@@ -106,7 +108,7 @@ describe Jobs::Payload do
   it "fails with its type's backoff" do
     with_db do |db|
       queue = Jobs::Queue.new(clock: -> { NOW })
-      id = db.using_connection { |connection| queue.enqueue(connection, SendMail.new("a")) } || fail "not added"
+      id = db.write { |transaction| queue.enqueue(transaction.connection, SendMail.new("a")) } || fail "not added"
       runner(db, queue).handle(SendMail) { raise "boom" }.drain.should eq 1
       failed = row(db, id)
       {failed.status, failed.run_at}.should eq({"scheduled", Jobs.format_time(NOW + 1.hour)})
@@ -116,11 +118,11 @@ describe Jobs::Payload do
   it "discards a job whose payload isn't of the type" do
     with_db do |db|
       stamp = Jobs.format_time(Time.utc)
-      db.exec <<-SQL, stamp, stamp, stamp
+      db.write(&.exec(<<-SQL, stamp, stamp, stamp))
         INSERT INTO jobs (kind, payload, status, priority, run_at, max_attempts, created_at, updated_at)
         VALUES ('Greet', jsonb('{"nom":"John"}'), 'queued', 0, ?, 5, ?, ?)
         SQL
-      id = db.scalar("SELECT max(id) FROM jobs").as(Int64)
+      id = db.read(&.scalar("SELECT max(id) FROM jobs")).as(Int64)
       runner(db).handle(Greet) { fail "ran" }.drain.should eq 1
       dead = row(db, id)
       {dead.status, dead.attempts}.should eq({"dead", 1})
@@ -130,7 +132,8 @@ describe Jobs::Payload do
 
   it "is scheduled with its type's settings" do
     with_db do |db|
-      db.using_connection do |connection|
+      db.write do |transaction|
+        connection = transaction.connection
         queue = Jobs::Queue.new
         queue.schedule(connection, "mail", Jobs::Interval.new(1.hour), SendMail.new("ops@example.com"))
         stored = queue.find_schedule(connection, "mail") || fail "not stored"

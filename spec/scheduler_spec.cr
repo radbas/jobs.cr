@@ -21,13 +21,13 @@ end
 
 # Stores *name* every minute with the job of *payload*, first due at the minute after *now*.
 private def schedule(db, name, payload = Mail.new, now = NOW, catch_up = false, schedule : Jobs::Schedule = MINUTELY) : Nil
-  db.using_connection do |connection|
-    Jobs::Queue.new(clock: -> { now }).schedule(connection, name, schedule, payload, catch_up)
+  db.write do |transaction|
+    Jobs::Queue.new(clock: -> { now }).schedule(transaction.connection, name, schedule, payload, catch_up)
   end
 end
 
 private def find(db, name) : Jobs::ScheduleInfo
-  db.using_connection { |connection| Jobs::Queue.new.find_schedule(connection, name) } || raise "no schedule #{name}"
+  db.read { |transaction| Jobs::Queue.new.find_schedule(transaction.connection, name) } || raise "no schedule #{name}"
 end
 
 private def next_at(db, name) : Time
@@ -36,7 +36,7 @@ end
 
 # The enqueued jobs, as the `n` of their payload and their `run_at`.
 private def enqueued(db) : Array({Int64, Time})
-  db.query_all("SELECT payload ->> 'n', run_at FROM jobs ORDER BY id", as: {Int64, String})
+  db.read(&.query_all("SELECT payload ->> 'n', run_at FROM jobs ORDER BY id", as: {Int64, String}))
     .map { |value, run_at| {value, Jobs.parse_time(run_at)} }
 end
 
@@ -62,12 +62,12 @@ private class CountingConnector
   def initialize(@inner : Jobs::DatabaseConnector)
   end
 
-  def transaction(& : DB::Connection ->) : Nil
+  def transaction(& : Radbas::SQLite::Connection ->) : Nil
     @transactions.add(1)
     @inner.transaction { |connection| yield connection }
   end
 
-  def read(& : DB::Connection ->) : Nil
+  def read(& : Radbas::SQLite::Connection ->) : Nil
     @inner.read { |connection| yield connection }
   end
 end
@@ -82,13 +82,13 @@ end
 
 # A finished job of *status* that finished at *finished_at*.
 private def finished(db, status, finished_at : Time) : Int64
-  id = db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Mail.new) } || raise "not added"
-  db.exec "UPDATE jobs SET status = ?, finished_at = ? WHERE id = ?", status, Jobs.format_time(finished_at), id
+  id = db.write { |transaction| Jobs::Queue.new.enqueue(transaction.connection, Mail.new) } || raise "not added"
+  db.write(&.exec("UPDATE jobs SET status = ?, finished_at = ? WHERE id = ?", status, Jobs.format_time(finished_at), id))
   id
 end
 
 private def ids(db) : Array(Int64)
-  db.query_all("SELECT id FROM jobs ORDER BY id", as: Int64)
+  db.read(&.query_all("SELECT id FROM jobs ORDER BY id", as: Int64))
 end
 
 describe Jobs::Scheduler do
@@ -156,7 +156,7 @@ describe Jobs::Scheduler do
       schedule(db, "pruned")
       clock = Clock.new(at)
       running(scheduler(db, clock)) { eventually { enqueued(db).size == 1 } }
-      db.exec "UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(at)
+      db.write(&.exec("UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(at)))
       clock.now = at + 30.seconds
       scheduler(db, clock, Jobs::Retention.new(succeeded: Time::Span.zero)).drain.should eq 0
       enqueued(db).should be_empty
@@ -176,7 +176,7 @@ describe Jobs::Scheduler do
       clock.now = at + 1.minute
       scheduler(db, clock).drain.should eq 0
       next_at(db, "keyed").should eq at + 2.minutes
-      db.exec "UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(clock.now)
+      db.write(&.exec("UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(clock.now)))
       clock.now = at + 2.minutes
       scheduler(db, clock).drain.should eq 1
       enqueued(db).map(&.[1]).should eq [at, at + 2.minutes]
@@ -187,7 +187,7 @@ describe Jobs::Scheduler do
     with_db do |db|
       at = NOW + 1.minute
       schedule(db, "unknown")
-      db.exec %(UPDATE jobs_schedules SET schedule = jsonb('{"type":"cron","spec":"* * * * *"}'))
+      db.write(&.exec(%(UPDATE jobs_schedules SET schedule = jsonb('{"type":"cron","spec":"* * * * *"}'))))
       clock = Clock.new(at)
       backend = Log::MemoryBackend.new
       scheduler = scheduler(db, clock, log: Log.new("radbas.jobs", backend, :info))
@@ -209,7 +209,7 @@ describe Jobs::Scheduler do
 
   it "enqueues the other schedules of a batch when one fails" do
     with_db do |db|
-      db.exec <<-SQL
+      db.write(&.exec(<<-SQL))
         CREATE TRIGGER refuse BEFORE INSERT ON jobs WHEN NEW.payload ->> 'n' = 13
         BEGIN SELECT RAISE(ABORT, 'refused'); END
         SQL
@@ -226,7 +226,7 @@ describe Jobs::Scheduler do
   it "refuses a schedule that isn't one of its own" do
     with_db do |db|
       expect_raises(ArgumentError) { schedule(db, "own", schedule: Stepping.new(1.second)) }
-      db.scalar("SELECT count(*) FROM jobs_schedules").should eq 0
+      db.read(&.scalar("SELECT count(*) FROM jobs_schedules")).should eq 0
     end
   end
 
@@ -250,7 +250,7 @@ describe Jobs::Scheduler do
       connector = CountingConnector.new(Jobs::DatabaseConnector.new(db))
       running(scheduler(db, clock, connector: connector)) { eventually { enqueued(db).size == 250 } }
       connector.transactions.get.should eq 3
-      db.scalar("SELECT count(*) FROM jobs_schedules WHERE next_at = ?", Jobs.format_time(at + 1.minute)).should eq 250
+      db.read(&.scalar("SELECT count(*) FROM jobs_schedules WHERE next_at = ?", Jobs.format_time(at + 1.minute))).should eq 250
     end
   end
 
@@ -295,7 +295,7 @@ describe "Jobs::Scheduler retention" do
       dead = finished(db, "dead", NOW - 2.days)
       older = finished(db, "dead", old)
       active = [old, NOW + 1.day].map do |run_at|
-        db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, Mail.new, run_at) } || fail "not added"
+        db.write { |transaction| Jobs::Queue.new.enqueue(transaction.connection, Mail.new, run_at) } || fail "not added"
       end
 
       Jobs::Scheduler.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new(clock: -> { NOW })).drain
@@ -318,11 +318,11 @@ describe "Jobs::Scheduler retention" do
 
   it "prunes in batches while it runs" do
     with_db do |db|
-      db.using_connection do |connection|
+      db.write do |transaction|
         queue = Jobs::Queue.new
-        2500.times { queue.enqueue(connection, Mail.new) }
+        2500.times { queue.enqueue(transaction.connection, Mail.new) }
       end
-      db.exec "UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(NOW - 2.days)
+      db.write(&.exec("UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(NOW - 2.days)))
       connector = CountingConnector.new(Jobs::DatabaseConnector.new(db))
       running(scheduler(db, Clock.new, Jobs::Retention.new, connector)) do
         eventually { ids(db).empty? }

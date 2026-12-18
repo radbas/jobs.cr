@@ -16,7 +16,7 @@ class Radbas::Jobs::Queue
   #
   # Raises `ArgumentError` for a *schedule* that `Schedule.from_json` doesn't read back as it is.
   def schedule(
-    connection : DB::Connection,
+    connection : Radbas::SQLite::Connection,
     name : String,
     schedule : Schedule,
     payload : Payload,
@@ -54,31 +54,31 @@ class Radbas::Jobs::Queue
       Jobs.format_time(Schedule.next!(schedule, now)),
       stamp,
       stamp,
-    ] of DB::Any
+    ] of Radbas::SQLite::Argument
     connection.exec(sql, args: args)
   end
 
   # Deletes the schedule *name*. `false` if there is none. Its enqueued jobs stay.
-  def unschedule(connection : DB::Connection, name : String) : Bool
-    connection.exec("DELETE FROM #{@schedules} WHERE name = ?", name).rows_affected == 1
+  def unschedule(connection : Radbas::SQLite::Connection, name : String) : Bool
+    connection.exec("DELETE FROM #{@schedules} WHERE name = ?", name) == 1
   end
 
   # The schedule *name*, `nil` if there is none.
-  def find_schedule(connection : DB::Connection, name : String) : ScheduleInfo?
+  def find_schedule(connection : Radbas::SQLite::Connection, name : String) : ScheduleInfo?
     sql = "SELECT #{SCHEDULE_COLUMNS} FROM #{@schedules} WHERE name = ?"
-    connection.query_one?(sql, name, &->read_schedule(DB::ResultSet))
+    connection.query_one?(sql, name, &->read_schedule(Radbas::SQLite::Row))
   end
 
   # All schedules, by name.
-  def schedules(connection : DB::Connection) : Array(ScheduleInfo)
+  def schedules(connection : Radbas::SQLite::Connection) : Array(ScheduleInfo)
     sql = "SELECT #{SCHEDULE_COLUMNS} FROM #{@schedules} ORDER BY name"
-    connection.query_all(sql, &->read_schedule(DB::ResultSet))
+    connection.query_all(sql, &->read_schedule(Radbas::SQLite::Row))
   end
 
   # :nodoc:
   # When the next schedule is due, `nil` if there are none. Leaves out the schedules named in
   # *except*. Only reads.
-  def next_tick(connection : DB::Connection, except : Array(String)) : Time?
+  def next_tick(connection : Radbas::SQLite::Connection, except : Array(String)) : Time?
     # walks the index of next_at up to the first schedule not left out; an empty *except* still
     # binds, so it is one statement
     sql = <<-SQL
@@ -92,32 +92,32 @@ class Radbas::Jobs::Queue
   # :nodoc:
   # Up to *limit* schedules whose next time has come by *now*, the earliest first. Leaves out the
   # schedules named in *except*.
-  def due_schedules(connection : DB::Connection, now : Time, except : Array(String), limit : Int32) : Array(ScheduleInfo)
+  def due_schedules(connection : Radbas::SQLite::Connection, now : Time, except : Array(String), limit : Int32) : Array(ScheduleInfo)
     sql = <<-SQL
       SELECT #{SCHEDULE_COLUMNS} FROM #{@schedules}
       WHERE next_at <= ? AND name NOT IN (SELECT value FROM json_each(?))
       ORDER BY next_at, name LIMIT ?
       SQL
-    connection.query_all(sql, Jobs.format_time(now), except.to_json, limit, &->read_schedule(DB::ResultSet))
+    connection.query_all(sql, Jobs.format_time(now), except.to_json, limit, &->read_schedule(Radbas::SQLite::Row))
   end
 
   # :nodoc:
   # Moves the next time of the schedule *name* from *at* to *next_at*, and records *last_at* as
   # the last time enqueued unless it is `nil`. `false` means its next time isn't *at* anymore:
   # another process handled that time, or the schedule changed.
-  def advance(connection : DB::Connection, name : String, at : Time, next_at : Time, last_at : Time?) : Bool
+  def advance(connection : Radbas::SQLite::Connection, name : String, at : Time, next_at : Time, last_at : Time?) : Bool
     sql = <<-SQL
       UPDATE #{@schedules} SET next_at = ?, last_at = coalesce(?, last_at)
       WHERE name = ? AND next_at = ?
       SQL
     args = [Jobs.format_time(next_at), last_at.try { |time| Jobs.format_time(time) }, name, Jobs.format_time(at)]
-    connection.exec(sql, args: args).rows_affected == 1
+    connection.exec(sql, args: args) == 1
   end
 
   # :nodoc:
   # Enqueues the job of *schedule* for the time *at*. Returns its id, or `nil` if an active job has
   # its key.
-  def enqueue_scheduled(connection : DB::Connection, schedule : ScheduleInfo, at : Time) : Int64?
+  def enqueue_scheduled(connection : Radbas::SQLite::Connection, schedule : ScheduleInfo, at : Time) : Int64?
     insert(
       connection,
       schedule.kind,
@@ -129,20 +129,20 @@ class Radbas::Jobs::Queue
     )
   end
 
-  private def read_schedule(result_set : DB::ResultSet) : ScheduleInfo
+  private def read_schedule(row : Radbas::SQLite::Row) : ScheduleInfo
     ScheduleInfo.new(
-      name: result_set.read(String),
-      raw_schedule: result_set.read(String),
-      kind: result_set.read(String),
-      raw_payload: result_set.read(String),
-      priority: result_set.read(Int64).to_i32,
-      max_attempts: result_set.read(Int64).to_i32,
-      key: result_set.read(String?),
-      catch_up: result_set.read(Int64) == 1,
-      next_at: Jobs.parse_time(result_set.read(String)),
-      last_at: result_set.read(String?).try { |value| Jobs.parse_time(value) },
-      created_at: Jobs.parse_time(result_set.read(String)),
-      updated_at: Jobs.parse_time(result_set.read(String)),
+      name: row.read(String),
+      raw_schedule: row.read(String),
+      kind: row.read(String),
+      raw_payload: row.read(String),
+      priority: row.read(Int64).to_i32,
+      max_attempts: row.read(Int64).to_i32,
+      key: row.read(String?),
+      catch_up: row.read(Int64) == 1,
+      next_at: Jobs.parse_time(row.read(String)),
+      last_at: row.read(String?).try { |value| Jobs.parse_time(value) },
+      created_at: Jobs.parse_time(row.read(String)),
+      updated_at: Jobs.parse_time(row.read(String)),
     )
   end
 end

@@ -7,9 +7,9 @@ authors:
   - Johannes Rabausch <mail@jrabausch.de>
 
 dependencies:
-  sqlite3:
-    github: crystal-lang/crystal-sqlite3
-    version: ~> 0.24
+  radbas-sqlite:
+    github: radbas/sqlite.cr
+    version: ~> 0.3
 
 development_dependencies:
   ameba:

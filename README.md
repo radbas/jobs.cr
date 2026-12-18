@@ -4,7 +4,7 @@
 
 A durable job queue for Crystal in SQLite, with workers, retries and schedules. No Redis or other queue service: the jobs live in a table of your database, and a job is enqueued in your own transaction, together with the write that causes it.
 
-It needs Crystal 1.22 or later and works with SQLite only, 3.45 or later. Its only dependency is [crystal-sqlite3](https://github.com/crystal-lang/crystal-sqlite3), and it takes the [crystal-db](https://github.com/crystal-lang/crystal-db) types that come with it (`DB::Database`, `DB::Connection`). Its SQL is SQLite's: other adapters aren't supported.
+It needs Crystal 1.22 or later and works with SQLite only, 3.45 or later. Its only dependency is [radbas-sqlite](https://github.com/radbas/sqlite.cr), whose types it takes (`Radbas::SQLite::Database`, `Radbas::SQLite::Connection`). Its SQL is SQLite's: other databases aren't supported.
 
 ## Installation
 
@@ -24,10 +24,10 @@ It needs Crystal 1.22 or later and works with SQLite only, 3.45 or later. Its on
 ```crystal
 require "radbas-jobs"
 
-db = DB.open("sqlite3:./data.db?journal_mode=wal&busy_timeout=5000")
-db.using_connection { |connection| Radbas::Jobs::Schema.create(connection) }
+database = Radbas::SQLite::Database.new("./data.db")
+database.write { |transaction| Radbas::Jobs::Schema.create(transaction.connection) }
 
-connector = Radbas::Jobs::DatabaseConnector.new(db)
+connector = Radbas::Jobs::DatabaseConnector.new(database)
 queue = Radbas::Jobs::Queue.new
 
 # A job type: its JSON is the payload.
@@ -48,9 +48,9 @@ end
 runner.start
 
 # Enqueue a job, in a transaction of yours.
-connector.transaction do |connection|
-  connection.exec "INSERT INTO orders (id) VALUES (?)", 42
-  queue.enqueue(connection, SendMail.new("john@example.com"))
+database.write do |transaction|
+  transaction.exec "INSERT INTO orders (id) VALUES (?)", 42
+  queue.enqueue(transaction.connection, SendMail.new("john@example.com"))
 end
 runner.notify # look now instead of at the next poll
 
@@ -114,7 +114,7 @@ end
 
 ## The queue
 
-`Queue` is stateless SQL on a `DB::Connection` you hand in, and it never starts a transaction itself:
+`Queue` is stateless SQL on a `Radbas::SQLite::Connection` you hand in, e.g. `transaction.connection` in a `database.write`, and it never starts a transaction itself:
 
 - `enqueue(connection, payload, run_at = now)` adds the job and returns its id, or `nil` if its key is taken.
 - `schedule`, `unschedule`, `schedules` and `find_schedule` manage the stored schedules, see The scheduler.
@@ -138,9 +138,6 @@ With a `job_key`, a job is not added while another job with the same key is acti
 ## The runner
 
 `Runner` claims jobs with one dispatcher fiber and runs them with *workers* fibers, in the execution context that creates the runner. Fibers suit I/O-bound jobs; a CPU-heavy handler holds its thread until it yields, and blocks the other fibers there. For parallelism, pass `context: Fiber::ExecutionContext::Parallel.new("jobs", 4)`.
-
-> [!WARNING]
-> crystal-db's statements on a `DB::Database` itself (`db.exec`, `db.query`, `db.scalar`) aren't safe across threads: with crystal-db 0.15 they crashed under a `Parallel` context. With one, the whole process, handlers *and* the rest of your application, must use explicit connections: `db.using_connection`, or `connector.transaction` and `connector.read`. The runner and the scheduler only use those.
 
 A handler gets the payload and the `Job`: its `id`, `kind`, `attempt`, `max_attempts`, `last_attempt?`, and the control of the run. How a run ends:
 
@@ -254,11 +251,11 @@ Radbas::Jobs::Scheduler.new(connector, queue, retention: Radbas::Jobs::Retention
 
 ## Connecting to your storage
 
-Runner and scheduler call the queue through a `Connector`, with each call in a transaction of its own: `transaction` for writes and `read` for reads. `DatabaseConnector` starts write transactions with `BEGIN IMMEDIATE`, since in WAL mode a deferred transaction that reads and then writes fails with `SQLITE_BUSY`, and it serializes the process's writes with a fiber-aware lock. If your application has its own storage layer and write lock, implement `Connector` on it, so the jobs' writes take the same lock.
+Runner and scheduler call the queue through a `Connector`, with each call in a transaction of its own: `transaction` for writes and `read` for reads. `DatabaseConnector` runs them in `write` and `read` of the `Radbas::SQLite::Database` you pass, the one your application writes to as well: the jobs' writes take the same fiber-aware lock as yours and start with `BEGIN IMMEDIATE`, since in WAL mode a deferred transaction that reads and then writes fails with `SQLITE_BUSY`. A call inside a transaction of the current fiber joins it, as a savepoint for a write. If your application has a storage layer of its own around the database, implement `Connector` on it instead.
 
 ## Testing
 
-In specs, open `sqlite3::memory:?max_pool_size=1` (each connection to `:memory:` gets a database of its own) and create the schema in it. Assert what your code enqueued with `queue.list`, then run it with `runner.drain`: it runs the due jobs one after another in the calling fiber, through the same handlers and `around` blocks, and returns how many ran. `scheduler.drain` enqueues the due schedules' jobs and prunes the same way. A queue with a fixed clock, `Queue.new(clock: -> { time })`, makes times predictable.
+In specs, open `Radbas::SQLite::Database.new(":memory:")`, a database in memory on a single connection, and create the schema in a `write`. Assert what your code enqueued with `queue.list`, then run it with `runner.drain`: it runs the due jobs one after another in the calling fiber, through the same handlers and `around` blocks, and returns how many ran. `scheduler.drain` enqueues the due schedules' jobs and prunes the same way. A queue with a fixed clock, `Queue.new(clock: -> { time })`, makes times predictable.
 
 Both drains also suit a process that only works off what is due and exits, e.g. from cron. `runner.drain(limit: 100)` runs at most *limit* jobs, so a job that snoozes without delay can't keep it busy. Neither can be called on a started runner or scheduler.
 

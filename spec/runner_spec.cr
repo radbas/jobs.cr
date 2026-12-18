@@ -1,7 +1,7 @@
 require "./spec_helper"
 
 private def enqueue(db, payload : Jobs::Payload = Mail.new) : Int64
-  db.using_connection { |connection| Jobs::Queue.new.enqueue(connection, payload) || raise "duplicate key" }
+  db.write { |transaction| Jobs::Queue.new.enqueue(transaction.connection, payload) || raise "duplicate key" }
 end
 
 private def runner(
@@ -25,12 +25,12 @@ private class FlakyConnector
   def initialize(@inner : Jobs::DatabaseConnector)
   end
 
-  def transaction(& : DB::Connection ->) : Nil
-    raise DB::Error.new("the disk is gone") if @failing.get
+  def transaction(& : Radbas::SQLite::Connection ->) : Nil
+    raise Radbas::SQLite::Error.new("the disk is gone", 10) if @failing.get
     @inner.transaction { |connection| yield connection }
   end
 
-  def read(& : DB::Connection ->) : Nil
+  def read(& : Radbas::SQLite::Connection ->) : Nil
     @inner.read { |connection| yield connection }
   end
 end
@@ -46,7 +46,7 @@ private class GatedConnector
   def initialize(@inner : Jobs::DatabaseConnector)
   end
 
-  def transaction(& : DB::Connection ->) : Nil
+  def transaction(& : Radbas::SQLite::Connection ->) : Nil
     if @first.swap(false)
       @entered.send(nil)
       @gate.receive
@@ -54,7 +54,7 @@ private class GatedConnector
     @inner.transaction { |connection| yield connection }
   end
 
-  def read(& : DB::Connection ->) : Nil
+  def read(& : Radbas::SQLite::Connection ->) : Nil
     @inner.read { |connection| yield connection }
   end
 end
@@ -77,7 +77,7 @@ ensure
 end
 
 private def max_attempts(db, id) : Int64
-  db.scalar("SELECT max_attempts FROM jobs WHERE id = ?", id).as(Int64)
+  db.read(&.scalar("SELECT max_attempts FROM jobs WHERE id = ?", id)).as(Int64)
 end
 
 describe Jobs::Runner do
@@ -119,7 +119,7 @@ describe Jobs::Runner do
       running(runner) do
         started.receive
         # another worker took the job over
-        db.exec("UPDATE jobs SET claims = claims + 1 WHERE id = ?", id)
+        db.write(&.exec("UPDATE jobs SET claims = claims + 1 WHERE id = ?", id))
         cancelled.receive.should be_true
       end
       row(db, id).status.should eq "running"
@@ -138,7 +138,7 @@ describe Jobs::Runner do
       end
       running(runner) do
         started.receive
-        db.using_connection { |connection| Jobs::Queue.new.cancel(connection, id).should be_true }
+        db.write { |transaction| Jobs::Queue.new.cancel(transaction.connection, id).should be_true }
         cancelled.receive.should be_true
         sleep 50.milliseconds
       end
@@ -352,7 +352,7 @@ describe Jobs::Runner do
 
   it "completes a job in the handler's transaction" do
     with_db do |db|
-      db.exec "CREATE TABLE notes (n INTEGER NOT NULL)"
+      db.write(&.exec("CREATE TABLE notes (n INTEGER NOT NULL)"))
       done = enqueue(db, Mail.new(1))
       failed = enqueue(db, Mail.new(2))
       backend = Log::MemoryBackend.new
@@ -374,7 +374,7 @@ describe Jobs::Runner do
       row(db, done).status.should eq "succeeded"
       failed_row = row(db, failed)
       {failed_row.status, failed_row.last_error}.should eq({"scheduled", "boom (Exception)"})
-      db.query_all("SELECT n FROM notes", as: Int64).should eq [1]
+      db.read(&.query_all("SELECT n FROM notes", as: Int64)).should eq [1]
       backend.entries.map(&.message).should eq ["job #{failed} (mail) failed on attempt 1 of 5"]
     end
   end
@@ -458,8 +458,8 @@ describe Jobs::Runner do
     with_db do |db|
       done = [enqueue(db), enqueue(db)]
       failed = enqueue(db, Report.new)
-      later = db.using_connection do |connection|
-        Jobs::Queue.new.enqueue(connection, Mail.new, Time.utc + 1.hour) || fail "not added"
+      later = db.write do |transaction|
+        Jobs::Queue.new.enqueue(transaction.connection, Mail.new, Time.utc + 1.hour) || fail "not added"
       end
       other = enqueue(db, Other.new)
       # a clock that stands still, so the failed job's retry doesn't come

@@ -30,7 +30,7 @@ class Radbas::Jobs::Queue
 
   # Adds the job of *payload*, due at *run_at*, by default now. Returns its id, or `nil` if an
   # active job has the same key, see `Payload#job_key`.
-  def enqueue(connection : DB::Connection, payload : Payload, run_at : Time? = nil) : Int64?
+  def enqueue(connection : Radbas::SQLite::Connection, payload : Payload, run_at : Time? = nil) : Int64?
     insert(
       connection,
       payload.class.job_kind,
@@ -43,22 +43,22 @@ class Radbas::Jobs::Queue
   end
 
   # The job *id*, `nil` if there is none.
-  def find(connection : DB::Connection, id : Int64) : JobInfo?
+  def find(connection : Radbas::SQLite::Connection, id : Int64) : JobInfo?
     sql = "SELECT #{INFO_COLUMNS} FROM #{@table} WHERE id = ?"
-    connection.query_one?(sql, id, &->read_info(DB::ResultSet))
+    connection.query_one?(sql, id, &->read_info(Radbas::SQLite::Row))
   end
 
   # Up to *limit* jobs, newest first, with *status* and of *kind* if given. For the next page,
   # pass the id of the last job as *before_id*.
   def list(
-    connection : DB::Connection,
+    connection : Radbas::SQLite::Connection,
     status : Status? = nil,
     kind : String? = nil,
     limit : Int32 = 100,
     before_id : Int64? = nil,
   ) : Array(JobInfo)
     conditions = [] of String
-    args = [] of DB::Any
+    args = [] of Radbas::SQLite::Argument
     if status
       conditions << "status = ?"
       args << status.sql
@@ -74,20 +74,20 @@ class Radbas::Jobs::Queue
     where = conditions.empty? ? "" : "WHERE #{conditions.join(" AND ")}"
     args << limit
     sql = "SELECT #{INFO_COLUMNS} FROM #{@table} #{where} ORDER BY id DESC LIMIT ?"
-    connection.query_all(sql, args: args, &->read_info(DB::ResultSet))
+    connection.query_all(sql, args: args, &->read_info(Radbas::SQLite::Row))
   end
 
   # How many jobs there are of each kind and status, those with none left out.
-  def counts(connection : DB::Connection) : Array(Count)
+  def counts(connection : Radbas::SQLite::Connection) : Array(Count)
     sql = "SELECT kind, status, count(*) FROM #{@table} GROUP BY kind, status ORDER BY kind, status"
-    connection.query_all(sql) do |result_set|
-      Count.new(result_set.read(String), Status.from_sql(result_set.read(String)), result_set.read(Int64))
+    connection.query_all(sql) do |row|
+      Count.new(row.read(String), Status.from_sql(row.read(String)), row.read(Int64))
     end
   end
 
   # Runs the job *id* now: a `scheduled`, `dead` or `cancelled` job is `queued`, with at least one
   # attempt left. `false` if there is no such job, or an active job has its key.
-  def retry(connection : DB::Connection, id : Int64) : Bool
+  def retry(connection : Radbas::SQLite::Connection, id : Int64) : Bool
     stamp = Jobs.format_time(now)
     sql = <<-SQL
       UPDATE OR IGNORE #{@table}
@@ -95,18 +95,18 @@ class Radbas::Jobs::Queue
         finished_at = NULL, updated_at = ?
       WHERE id = ? AND status IN ('scheduled', 'dead', 'cancelled')
       SQL
-    connection.exec(sql, stamp, stamp, id).rows_affected == 1
+    connection.exec(sql, stamp, stamp, id) == 1
   end
 
   # Cancels the job *id* unless it ended already. A running job's run is cancelled within a third
   # of its runner's lease, when the runner extends the lease; its end isn't recorded then.
-  def cancel(connection : DB::Connection, id : Int64) : Bool
+  def cancel(connection : Radbas::SQLite::Connection, id : Int64) : Bool
     stamp = Jobs.format_time(now)
     sql = <<-SQL
       UPDATE #{@table} SET status = 'cancelled', lease_until = NULL, finished_at = ?, updated_at = ?
       WHERE id = ? AND status IN ('scheduled', 'queued', 'running')
       SQL
-    connection.exec(sql, stamp, stamp, id).rows_affected == 1
+    connection.exec(sql, stamp, stamp, id) == 1
   end
 end
 

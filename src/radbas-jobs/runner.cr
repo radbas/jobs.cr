@@ -337,7 +337,7 @@ class Radbas::Jobs::Runner
 
   # A cancelled run is put back as it was, whatever the handler raised: if the lease was lost, the
   # fence keeps it from being recorded anyway.
-  private def record_end(connection : DB::Connection, job : Job, error : Exception?) : Bool
+  private def record_end(connection : Radbas::SQLite::Connection, job : Job, error : Exception?) : Bool
     case error
     when nil
       @queue.succeed(connection, job)
