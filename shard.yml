@@ -1,5 +1,5 @@
 name: radbas-jobs
-version: 0.3.0
+version: 0.4.0
 description: A durable job queue in SQLite, with workers, retries and schedules.
 repository: https://github.com/radbas/jobs.cr
 
