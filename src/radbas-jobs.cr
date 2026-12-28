@@ -2,6 +2,12 @@ require "radbas-sqlite"
 require "json"
 require "log"
 
+module Radbas
+  # Reopened here so `crystal docs` documents `Radbas::Jobs`: the namespace is first defined by
+  # radbas-sqlite, and the generator skips types with no location in src/
+  # (crystal-lang/crystal#11180).
+end
+
 # A durable job queue in SQLite. Only SQLite: radbas-sqlite provides the transactions, the SQL is
 # SQLite's.
 #
