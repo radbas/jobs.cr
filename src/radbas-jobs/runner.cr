@@ -222,13 +222,13 @@ class Radbas::Jobs::Runner
 
   private def next_due(kinds : Array(String)) : Time?
     due : Time? = nil
-    @connector.read { |connection| due = @queue.next_due(connection, kinds) }
+    @connector.read { |transaction| due = @queue.next_due(transaction, kinds) }
     due
   end
 
   private def claim(kinds : Array(String)) : Job?
     job : Job? = nil
-    @connector.transaction { |connection| job = @queue.claim(connection, kinds, @lease) }
+    @connector.transaction { |transaction| job = @queue.claim(transaction, kinds, @lease) }
     job
   end
 
@@ -294,7 +294,7 @@ class Radbas::Jobs::Runner
         kept = true
         extended = @queue.now + @lease
         begin
-          @connector.transaction { |connection| kept = @queue.extend(connection, job, @lease) }
+          @connector.transaction { |transaction| kept = @queue.extend(transaction, job, @lease) }
         rescue exception
           @log.error(exception: exception) { "could not extend the lease of job #{job.id}" }
           next if @queue.now < lease_until
@@ -321,7 +321,7 @@ class Radbas::Jobs::Runner
     loop do
       kept = false
       begin
-        @connector.transaction { |connection| kept = record_end(connection, job, error) }
+        @connector.transaction { |transaction| kept = record_end(transaction, job, error) }
       rescue exception
         @log.error(exception: exception) { "could not record the end of job #{job.id}" }
         break if job.lost?
@@ -337,19 +337,19 @@ class Radbas::Jobs::Runner
 
   # A cancelled run is put back as it was, whatever the handler raised: if the lease was lost, the
   # fence keeps it from being recorded anyway.
-  private def record_end(connection : Radbas::SQLite::Connection, job : Job, error : Exception?) : Bool
+  private def record_end(transaction : Radbas::SQLite::Transaction, job : Job, error : Exception?) : Bool
     case error
     when nil
-      @queue.succeed(connection, job)
+      @queue.succeed(transaction, job)
     when Discard
-      @queue.discard(connection, job, describe(error))
+      @queue.discard(transaction, job, describe(error))
     when Snooze
-      @queue.snooze(connection, job, error.delay)
+      @queue.snooze(transaction, job, error.delay)
     else
       if job.cancelled?
-        @queue.snooze(connection, job, Time::Span.zero)
+        @queue.snooze(transaction, job, Time::Span.zero)
       else
-        @queue.fail(connection, job, describe(error), @registrations[job.kind].backoff.delay(job.attempt))
+        @queue.fail(transaction, job, describe(error), @registrations[job.kind].backoff.delay(job.attempt))
       end
     end
   end

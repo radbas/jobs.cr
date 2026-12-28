@@ -1,7 +1,7 @@
 require "./spec_helper"
 
 private def enqueue(db, payload : Jobs::Payload = Mail.new) : Int64
-  db.write { |transaction| Jobs::Queue.new.enqueue(transaction.connection, payload) || raise "duplicate key" }
+  db.write { |transaction| Jobs::Queue.new.enqueue(transaction, payload) || raise "duplicate key" }
 end
 
 private def runner(
@@ -25,13 +25,13 @@ private class FlakyConnector
   def initialize(@inner : Jobs::DatabaseConnector)
   end
 
-  def transaction(& : Radbas::SQLite::Connection ->) : Nil
+  def transaction(& : Radbas::SQLite::Transaction ->) : Nil
     raise Radbas::SQLite::Error.new("the disk is gone", 10) if @failing.get
-    @inner.transaction { |connection| yield connection }
+    @inner.transaction { |transaction| yield transaction }
   end
 
-  def read(& : Radbas::SQLite::Connection ->) : Nil
-    @inner.read { |connection| yield connection }
+  def read(& : Radbas::SQLite::Transaction ->) : Nil
+    @inner.read { |transaction| yield transaction }
   end
 end
 
@@ -46,16 +46,16 @@ private class GatedConnector
   def initialize(@inner : Jobs::DatabaseConnector)
   end
 
-  def transaction(& : Radbas::SQLite::Connection ->) : Nil
+  def transaction(& : Radbas::SQLite::Transaction ->) : Nil
     if @first.swap(false)
       @entered.send(nil)
       @gate.receive
     end
-    @inner.transaction { |connection| yield connection }
+    @inner.transaction { |transaction| yield transaction }
   end
 
-  def read(& : Radbas::SQLite::Connection ->) : Nil
-    @inner.read { |connection| yield connection }
+  def read(& : Radbas::SQLite::Transaction ->) : Nil
+    @inner.read { |transaction| yield transaction }
   end
 end
 
@@ -138,7 +138,7 @@ describe Jobs::Runner do
       end
       running(runner) do
         started.receive
-        db.write { |transaction| Jobs::Queue.new.cancel(transaction.connection, id).should be_true }
+        db.write { |transaction| Jobs::Queue.new.cancel(transaction, id).should be_true }
         cancelled.receive.should be_true
         sleep 50.milliseconds
       end
@@ -362,9 +362,9 @@ describe Jobs::Runner do
       log = Log.new("radbas.jobs", backend, :warn)
       runner = runner(db, workers: 1, lease: 300.milliseconds, queue: Jobs::Queue.new(clock: -> { frozen }), log: log)
         .handle(Mail) do |mail, job|
-          connector.transaction do |connection|
-            connection.exec "INSERT INTO notes (n) VALUES (?)", mail.n
-            job.complete(connection)
+          connector.transaction do |transaction|
+            transaction.exec "INSERT INTO notes (n) VALUES (?)", mail.n
+            job.complete(transaction)
             raise "boom" if mail.n == 2
           end
           # outlive a heartbeat, which finds the job ended
@@ -459,7 +459,7 @@ describe Jobs::Runner do
       done = [enqueue(db), enqueue(db)]
       failed = enqueue(db, Report.new)
       later = db.write do |transaction|
-        Jobs::Queue.new.enqueue(transaction.connection, Mail.new, Time.utc + 1.hour) || fail "not added"
+        Jobs::Queue.new.enqueue(transaction, Mail.new, Time.utc + 1.hour) || fail "not added"
       end
       other = enqueue(db, Other.new)
       # a clock that stands still, so the failed job's retry doesn't come

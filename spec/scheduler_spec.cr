@@ -22,12 +22,12 @@ end
 # Stores *name* every minute with the job of *payload*, first due at the minute after *now*.
 private def schedule(db, name, payload = Mail.new, now = NOW, catch_up = false, schedule : Jobs::Schedule = MINUTELY) : Nil
   db.write do |transaction|
-    Jobs::Queue.new(clock: -> { now }).schedule(transaction.connection, name, schedule, payload, catch_up)
+    Jobs::Queue.new(clock: -> { now }).schedule(transaction, name, schedule, payload, catch_up)
   end
 end
 
 private def find(db, name) : Jobs::ScheduleInfo
-  db.read { |transaction| Jobs::Queue.new.find_schedule(transaction.connection, name) } || raise "no schedule #{name}"
+  db.read { |transaction| Jobs::Queue.new.find_schedule(transaction, name) } || raise "no schedule #{name}"
 end
 
 private def next_at(db, name) : Time
@@ -53,22 +53,23 @@ private struct Stepping < Jobs::Schedule
   end
 end
 
-# Counts the write transactions.
+# Counts the write transactions, not the savepoints nested in them.
 private class CountingConnector
   include Jobs::Connector
 
   getter transactions = Atomic(Int32).new(0)
 
-  def initialize(@inner : Jobs::DatabaseConnector)
+  def initialize(@db : Radbas::SQLite::Database)
+    @inner = Jobs::DatabaseConnector.new(@db)
   end
 
-  def transaction(& : Radbas::SQLite::Connection ->) : Nil
-    @transactions.add(1)
-    @inner.transaction { |connection| yield connection }
+  def transaction(& : Radbas::SQLite::Transaction ->) : Nil
+    @transactions.add(1) unless @db.current
+    @inner.transaction { |transaction| yield transaction }
   end
 
-  def read(& : Radbas::SQLite::Connection ->) : Nil
-    @inner.read { |connection| yield connection }
+  def read(& : Radbas::SQLite::Transaction ->) : Nil
+    @inner.read { |transaction| yield transaction }
   end
 end
 
@@ -82,7 +83,7 @@ end
 
 # A finished job of *status* that finished at *finished_at*.
 private def finished(db, status, finished_at : Time) : Int64
-  id = db.write { |transaction| Jobs::Queue.new.enqueue(transaction.connection, Mail.new) } || raise "not added"
+  id = db.write { |transaction| Jobs::Queue.new.enqueue(transaction, Mail.new) } || raise "not added"
   db.write(&.exec("UPDATE jobs SET status = ?, finished_at = ? WHERE id = ?", status, Jobs.format_time(finished_at), id))
   id
 end
@@ -247,7 +248,7 @@ describe Jobs::Scheduler do
       at = NOW + 1.minute
       250.times { |index| schedule(db, "s#{index}") }
       clock = Clock.new(at)
-      connector = CountingConnector.new(Jobs::DatabaseConnector.new(db))
+      connector = CountingConnector.new(db)
       running(scheduler(db, clock, connector: connector)) { eventually { enqueued(db).size == 250 } }
       connector.transactions.get.should eq 3
       db.read(&.scalar("SELECT count(*) FROM jobs_schedules WHERE next_at = ?", Jobs.format_time(at + 1.minute))).should eq 250
@@ -295,7 +296,7 @@ describe "Jobs::Scheduler retention" do
       dead = finished(db, "dead", NOW - 2.days)
       older = finished(db, "dead", old)
       active = [old, NOW + 1.day].map do |run_at|
-        db.write { |transaction| Jobs::Queue.new.enqueue(transaction.connection, Mail.new, run_at) } || fail "not added"
+        db.write { |transaction| Jobs::Queue.new.enqueue(transaction, Mail.new, run_at) } || fail "not added"
       end
 
       Jobs::Scheduler.new(Jobs::DatabaseConnector.new(db), Jobs::Queue.new(clock: -> { NOW })).drain
@@ -320,10 +321,10 @@ describe "Jobs::Scheduler retention" do
     with_db do |db|
       db.write do |transaction|
         queue = Jobs::Queue.new
-        2500.times { queue.enqueue(transaction.connection, Mail.new) }
+        2500.times { queue.enqueue(transaction, Mail.new) }
       end
       db.write(&.exec("UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(NOW - 2.days)))
-      connector = CountingConnector.new(Jobs::DatabaseConnector.new(db))
+      connector = CountingConnector.new(db)
       running(scheduler(db, Clock.new, Jobs::Retention.new, connector)) do
         eventually { ids(db).empty? }
       end

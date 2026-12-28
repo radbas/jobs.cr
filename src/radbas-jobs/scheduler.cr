@@ -19,8 +19,8 @@
 # keeps them all. Several schedulers may run at once.
 #
 # ```
-# connector.transaction do |connection|
-#   queue.schedule(connection, "cleanup", Radbas::Jobs::Interval.new(1.hour, 17.minutes), Cleanup.new)
+# connector.transaction do |transaction|
+#   queue.schedule(transaction, "cleanup", Radbas::Jobs::Interval.new(1.hour, 17.minutes), Cleanup.new)
 # end
 # scheduler = Radbas::Jobs::Scheduler.new(connector, queue)
 # scheduler.start
@@ -122,7 +122,7 @@ class Radbas::Jobs::Scheduler
   private def next_tick(now : Time) : Time?
     except = parked(now)
     due : Time? = nil
-    @connector.read { |connection| due = @queue.next_tick(connection, except) }
+    @connector.read { |transaction| due = @queue.next_tick(transaction, except) }
     due
   end
 
@@ -138,42 +138,39 @@ class Radbas::Jobs::Scheduler
     except = parked(now)
     fired = 0
     enqueued = 0
-    @connector.transaction do |connection|
-      due = @queue.due_schedules(connection, now, except, BATCH)
+    @connector.transaction do |transaction|
+      due = @queue.due_schedules(transaction, now, except, BATCH)
       fired = due.size
-      due.each { |info| enqueued += 1 if fire(connection, info, now) }
+      due.each { |info| enqueued += 1 if fire(info, now) }
     end
     {fired, enqueued}
   end
 
   # Moves the schedule *info* past *now* and enqueues its job for its next time, unless that was
-  # missed. Each schedule runs in a savepoint: one that fails is rolled back alone, logged, and
-  # left alone until *retry* has passed. Returns whether it enqueued a job.
-  private def fire(connection : Radbas::SQLite::Connection, info : ScheduleInfo, now : Time) : Bool
+  # missed. Runs inside the transaction of `#fire_due`, each schedule in a savepoint of it, see
+  # `Connector#transaction`: one that fails is rolled back alone, logged, and left alone until
+  # *retry* has passed. Returns whether it enqueued a job.
+  private def fire(info : ScheduleInfo, now : Time) : Bool
     at = info.next_at
     on_time = info.catch_up || now - at <= @grace
-    connection.exec "SAVEPOINT radbas_jobs_fire"
-    begin
+    id : Int64? = nil
+    @connector.transaction do |savepoint|
       next_at = Schedule.next!(info.schedule, {at, now}.max)
-      id = nil
-      if @queue.advance(connection, info.name, at, next_at, on_time ? at : nil) && on_time
-        id = @queue.enqueue_scheduled(connection, info, at)
+      if @queue.advance(savepoint, info.name, at, next_at, on_time ? at : nil) && on_time
+        id = @queue.enqueue_scheduled(savepoint, info, at)
         unless id
           @log.info { "skipped the time #{at} of the schedule #{info.name}: its job of an earlier time is active" }
         end
       elsif !on_time
         @log.info { "skipped the missed time #{at} of the schedule #{info.name}" }
       end
-      connection.exec "RELEASE radbas_jobs_fire"
-    rescue exception
-      connection.exec "ROLLBACK TO radbas_jobs_fire"
-      connection.exec "RELEASE radbas_jobs_fire"
-      @log.error(exception: exception) { "could not enqueue the schedule #{info.name}: #{info.raw_schedule}" }
-      @parked[info.name] = now + @retry
-      return false
     end
     @log.debug { "enqueued job #{id} of the schedule #{info.name} for #{at}" } if id
     !id.nil?
+  rescue exception
+    @log.error(exception: exception) { "could not enqueue the schedule #{info.name}: #{info.raw_schedule}" }
+    @parked[info.name] = now + @retry
+    false
   end
 
   # Deletes a batch of finished jobs of each status when *prune_every* has passed since the last
@@ -185,7 +182,7 @@ class Radbas::Jobs::Scheduler
     more = false
     retention.ages.each do |status, age|
       deleted = 0_i64
-      @connector.transaction { |connection| deleted = @queue.prune(connection, status, age, PRUNE_BATCH) }
+      @connector.transaction { |transaction| deleted = @queue.prune(transaction, status, age, PRUNE_BATCH) }
       @log.debug { "deleted #{deleted} #{status.sql} jobs" } if deleted > 0
       more ||= deleted == PRUNE_BATCH
     end

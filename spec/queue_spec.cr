@@ -4,15 +4,15 @@ private LEASE = 1.minute
 private KINDS = %w[mail report]
 
 private def enqueue(db, queue, payload : Jobs::Payload = Mail.new, run_at : Time? = nil) : Int64
-  db.write { |transaction| queue.enqueue(transaction.connection, payload, run_at) || raise "duplicate key" }
+  db.write { |transaction| queue.enqueue(transaction, payload, run_at) || raise "duplicate key" }
 end
 
 private def claim(db, queue, kinds = KINDS) : Jobs::Job?
-  db.write { |transaction| queue.claim(transaction.connection, kinds, LEASE) }
+  db.write { |transaction| queue.claim(transaction, kinds, LEASE) }
 end
 
 private def next_due(db, queue, kinds = KINDS) : Time?
-  db.read { |transaction| queue.next_due(transaction.connection, kinds) }
+  db.read { |transaction| queue.next_due(transaction, kinds) }
 end
 
 # A queue on a clock the spec moves.
@@ -33,7 +33,7 @@ describe Jobs::Queue do
     with_db do |db|
       sql = "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'jobs%' ORDER BY name"
       db.read(&.query_all(sql, as: String)).should eq ["jobs", "jobs_schedules"]
-      db.write { |transaction| Jobs::Schema.create(transaction.connection) }
+      db.write { |transaction| Jobs::Schema.create(transaction) }
       db.read(&.query_all(sql, as: String)).should eq ["jobs", "jobs_schedules"]
     end
     Jobs::Schema.sql("other_jobs").should contain "CREATE TABLE IF NOT EXISTS other_jobs_schedules (\n"
@@ -54,7 +54,7 @@ describe Jobs::Queue do
       expect_raises(Exception, "payment declined") do
         db.write do |transaction|
           transaction.exec "INSERT INTO orders (id) VALUES (?)", 42
-          Jobs::Queue.new.enqueue(transaction.connection, Mail.new)
+          Jobs::Queue.new.enqueue(transaction, Mail.new)
           raise "payment declined"
         end
       end
@@ -106,7 +106,7 @@ describe Jobs::Queue do
       clock = Clock.new
       queue = queue_at(clock)
       db.write do |transaction|
-        (Jobs::Queue::PROMOTE_LIMIT + 2).times { queue.enqueue(transaction.connection, Mail.new, NOW + 1.second) }
+        (Jobs::Queue::PROMOTE_LIMIT + 2).times { queue.enqueue(transaction, Mail.new, NOW + 1.second) }
       end
       clock.now = NOW + 1.second
       count = ->(status : String) { db.read(&.scalar("SELECT count(*) FROM jobs WHERE status = ?", status)) }
@@ -230,20 +230,19 @@ describe Jobs::Queue do
       clock.now = NOW + LEASE
       current = claim(db, queue) || fail "not claimed again"
       db.write do |transaction|
-        connection = transaction.connection
-        queue.extend(connection, stale, LEASE).should be_false
-        queue.succeed(connection, stale).should be_false
-        queue.fail(connection, stale, "boom", 1.second).should be_false
-        queue.snooze(connection, stale, 1.second).should be_false
-        queue.discard(connection, stale, "gone").should be_false
-        expect_raises(Jobs::Cancelled) { stale.complete(connection) }
-        queue.extend(connection, current, LEASE * 2).should be_true
+        queue.extend(transaction, stale, LEASE).should be_false
+        queue.succeed(transaction, stale).should be_false
+        queue.fail(transaction, stale, "boom", 1.second).should be_false
+        queue.snooze(transaction, stale, 1.second).should be_false
+        queue.discard(transaction, stale, "gone").should be_false
+        expect_raises(Jobs::Cancelled) { stale.complete(transaction) }
+        queue.extend(transaction, current, LEASE * 2).should be_true
       end
       row(db, current.id).lease_until.should eq Jobs.format_time(NOW + LEASE * 3)
-      db.write { |transaction| current.complete(transaction.connection) }
+      db.write { |transaction| current.complete(transaction) }
       row(db, current.id).status.should eq "succeeded"
       current.completed?.should be_true
-      db.write { |transaction| queue.succeed(transaction.connection, current).should be_false }
+      db.write { |transaction| queue.succeed(transaction, current).should be_false }
     end
   end
 
@@ -253,7 +252,7 @@ describe Jobs::Queue do
       queue = queue_at(clock)
       id = enqueue(db, queue, Mail.new(max_attempts: 2))
       first = claim(db, queue) || fail "not claimed"
-      db.write { |transaction| queue.fail(transaction.connection, first, "boom (Exception)", 10.seconds).should be_true }
+      db.write { |transaction| queue.fail(transaction, first, "boom (Exception)", 10.seconds).should be_true }
       failed = row(db, id)
       failed.status.should eq "scheduled"
       failed.run_at.should eq Jobs.format_time(NOW + 10.seconds)
@@ -266,7 +265,7 @@ describe Jobs::Queue do
       next_due(db, queue).should eq NOW + 10.seconds
       clock.now = NOW + 10.seconds
       second = claim(db, queue) || fail "not retried"
-      db.write { |transaction| queue.fail(transaction.connection, second, "again", 10.seconds).should be_true }
+      db.write { |transaction| queue.fail(transaction, second, "again", 10.seconds).should be_true }
       dead = row(db, id)
       dead.status.should eq "dead"
       dead.attempts.should eq 2
@@ -283,10 +282,9 @@ describe Jobs::Queue do
       queue.now.should eq NOW
       ids = [enqueue(db, queue), enqueue(db, queue)]
       db.write do |transaction|
-        connection = transaction.connection
         [Time::Span.zero, 0.9.milliseconds].each do |delay|
-          job = queue.claim(connection, KINDS, LEASE) || fail "not claimed"
-          queue.fail(connection, job, "boom", delay).should be_true
+          job = queue.claim(transaction, KINDS, LEASE) || fail "not claimed"
+          queue.fail(transaction, job, "boom", delay).should be_true
         end
       end
       ids.map { |id| {row(db, id).status, row(db, id).run_at} }.should eq [{"queued", Jobs.format_time(NOW)}] * 2
@@ -319,21 +317,20 @@ describe Jobs::Queue do
       clock = Clock.new
       queue = queue_at(clock)
       db.write do |transaction|
-        connection = transaction.connection
-        5.times { queue.enqueue(connection, Mail.new) }
-        connection.exec "UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(NOW)
-        dead = queue.enqueue(connection, Mail.new) || fail "not added"
-        connection.exec "UPDATE jobs SET status = 'dead', finished_at = ? WHERE id = ?", Jobs.format_time(NOW), dead
-        waiting = queue.enqueue(connection, Mail.new) || fail "not added"
+        5.times { queue.enqueue(transaction, Mail.new) }
+        transaction.exec "UPDATE jobs SET status = 'succeeded', finished_at = ?", Jobs.format_time(NOW)
+        dead = queue.enqueue(transaction, Mail.new) || fail "not added"
+        transaction.exec "UPDATE jobs SET status = 'dead', finished_at = ? WHERE id = ?", Jobs.format_time(NOW), dead
+        waiting = queue.enqueue(transaction, Mail.new) || fail "not added"
 
         succeeded = Jobs::Status::Succeeded
-        queue.prune(connection, succeeded, 1.hour, 10).should eq 0
+        queue.prune(transaction, succeeded, 1.hour, 10).should eq 0
         clock.now = NOW + 1.hour + 1.millisecond
-        Array.new(4) { queue.prune(connection, succeeded, 1.hour, 2) }.should eq [2, 2, 1, 0]
-        queue.find(connection, dead).should_not be_nil
-        queue.find(connection, waiting).should_not be_nil
-        queue.prune(connection, Jobs::Status::Queued, Time::Span.zero, 10).should eq 0
-        queue.prune(connection, Jobs::Status::Dead, 1.hour, 10).should eq 1
+        Array.new(4) { queue.prune(transaction, succeeded, 1.hour, 2) }.should eq [2, 2, 1, 0]
+        queue.find(transaction, dead).should_not be_nil
+        queue.find(transaction, waiting).should_not be_nil
+        queue.prune(transaction, Jobs::Status::Queued, Time::Span.zero, 10).should eq 0
+        queue.prune(transaction, Jobs::Status::Dead, 1.hour, 10).should eq 1
       end
     end
   end
@@ -376,7 +373,7 @@ describe "Jobs::Queue handler control" do
       queue = queue_at(Clock.new)
       id = enqueue(db, queue)
       job = claim(db, queue) || fail "not claimed"
-      db.write { |transaction| queue.discard(transaction.connection, job, "gone").should be_true }
+      db.write { |transaction| queue.discard(transaction, job, "gone").should be_true }
       dead = row(db, id)
       dead.status.should eq "dead"
       dead.last_error.should eq "gone"
@@ -390,7 +387,7 @@ describe "Jobs::Queue handler control" do
       queue = queue_at(clock)
       id = enqueue(db, queue, Mail.new(max_attempts: 1))
       first = claim(db, queue) || fail "not claimed"
-      db.write { |transaction| queue.snooze(transaction.connection, first, 1.hour).should be_true }
+      db.write { |transaction| queue.snooze(transaction, first, 1.hour).should be_true }
       snoozed = row(db, id)
       snoozed.status.should eq "scheduled"
       snoozed.run_at.should eq Jobs.format_time(NOW + 1.hour)
@@ -404,10 +401,9 @@ describe "Jobs::Queue handler control" do
       second.claim.should eq 2
       second.last_attempt?.should be_true
       db.write do |transaction|
-        connection = transaction.connection
-        queue.extend(connection, first, LEASE).should be_false
-        queue.succeed(connection, first).should be_false
-        queue.snooze(connection, second, Time::Span.zero).should be_true
+        queue.extend(transaction, first, LEASE).should be_false
+        queue.succeed(transaction, first).should be_false
+        queue.snooze(transaction, second, Time::Span.zero).should be_true
       end
       row(db, id).status.should eq "queued"
     end
@@ -420,34 +416,33 @@ describe "Jobs::Queue keys" do
       clock = Clock.new
       queue = queue_at(clock)
       db.write do |transaction|
-        connection = transaction.connection
         keyed = Mail.new(key: "sync:1")
-        first = queue.enqueue(connection, keyed, NOW + 1.minute) || fail "not added"
-        queue.find(connection, first).try(&.key).should eq "sync:1"
+        first = queue.enqueue(transaction, keyed, NOW + 1.minute) || fail "not added"
+        queue.find(transaction, first).try(&.key).should eq "sync:1"
         # scheduled, queued, running and scheduled for a retry
-        queue.enqueue(connection, keyed).should be_nil
-        queue.enqueue(connection, Report.new(key: "sync:1")).should be_nil
-        queue.enqueue(connection, Mail.new(key: "sync:2")).should_not be_nil
-        queue.enqueue(connection, Mail.new).should_not be_nil
-        queue.enqueue(connection, Mail.new).should_not be_nil
+        queue.enqueue(transaction, keyed).should be_nil
+        queue.enqueue(transaction, Report.new(key: "sync:1")).should be_nil
+        queue.enqueue(transaction, Mail.new(key: "sync:2")).should_not be_nil
+        queue.enqueue(transaction, Mail.new).should_not be_nil
+        queue.enqueue(transaction, Mail.new).should_not be_nil
 
         clock.now = NOW + 1.minute
-        queue.claim(connection, ["mail"], LEASE).try(&.id).should_not eq first
-        queue.claim(connection, ["mail"], LEASE).try(&.id).should_not eq first
-        queue.claim(connection, ["mail"], LEASE).try(&.id).should_not eq first
-        queue.find(connection, first).try(&.status).should eq Jobs::Status::Queued
-        queue.enqueue(connection, keyed).should be_nil
-        job = queue.claim(connection, ["mail"], LEASE) || fail "not claimed"
+        queue.claim(transaction, ["mail"], LEASE).try(&.id).should_not eq first
+        queue.claim(transaction, ["mail"], LEASE).try(&.id).should_not eq first
+        queue.claim(transaction, ["mail"], LEASE).try(&.id).should_not eq first
+        queue.find(transaction, first).try(&.status).should eq Jobs::Status::Queued
+        queue.enqueue(transaction, keyed).should be_nil
+        job = queue.claim(transaction, ["mail"], LEASE) || fail "not claimed"
         job.id.should eq first
-        queue.enqueue(connection, keyed).should be_nil
-        queue.fail(connection, job, "boom", 30.seconds).should be_true
-        queue.enqueue(connection, keyed).should be_nil
+        queue.enqueue(transaction, keyed).should be_nil
+        queue.fail(transaction, job, "boom", 30.seconds).should be_true
+        queue.enqueue(transaction, keyed).should be_nil
 
         clock.now = NOW + 1.minute + 30.seconds
-        again = queue.claim(connection, ["mail"], LEASE) || fail "not claimed again"
+        again = queue.claim(transaction, ["mail"], LEASE) || fail "not claimed again"
         again.id.should eq first
-        queue.succeed(connection, again).should be_true
-        queue.enqueue(connection, keyed).should_not be_nil
+        queue.succeed(transaction, again).should be_true
+        queue.enqueue(transaction, keyed).should_not be_nil
       end
     end
   end
@@ -455,8 +450,8 @@ end
 
 private HOURLY = Jobs::Interval.new(1.hour)
 
-private def find_schedule(queue, connection, name) : Jobs::ScheduleInfo
-  queue.find_schedule(connection, name) || fail "no schedule #{name}"
+private def find_schedule(queue, transaction, name) : Jobs::ScheduleInfo
+  queue.find_schedule(transaction, name) || fail "no schedule #{name}"
 end
 
 describe "Jobs::Queue schedules" do
@@ -465,9 +460,8 @@ describe "Jobs::Queue schedules" do
       clock = Clock.new
       queue = queue_at(clock)
       db.write do |transaction|
-        connection = transaction.connection
-        queue.schedule(connection, "report", HOURLY, Report.new(1, priority: 3, key: "k"))
-        stored = find_schedule(queue, connection, "report")
+        queue.schedule(transaction, "report", HOURLY, Report.new(1, priority: 3, key: "k"))
+        stored = find_schedule(queue, transaction, "report")
         stored.raw_schedule.should eq %({"every":3600,"offset":0,"type":"interval"})
         stored.schedule.should eq HOURLY
         stored.kind.should eq "report"
@@ -481,16 +475,16 @@ describe "Jobs::Queue schedules" do
         # the same schedule a day later, at the next start
         later = NOW + 1.day
         clock.now = later
-        queue.schedule(connection, "report", HOURLY, Mail.new(max_attempts: 2), catch_up: true)
-        kept = find_schedule(queue, connection, "report")
+        queue.schedule(transaction, "report", HOURLY, Mail.new(max_attempts: 2), catch_up: true)
+        kept = find_schedule(queue, transaction, "report")
         kept.next_at.should eq stored.next_at
         {kept.kind, kept.priority, kept.max_attempts, kept.key, kept.catch_up}.should eq({"mail", 0, 2, nil, true})
         {kept.created_at, kept.updated_at}.should eq({NOW, later})
 
-        queue.schedule(connection, "report", Jobs::Interval.new(1.hour, 15.minutes), Mail.new)
-        find_schedule(queue, connection, "report").next_at.should eq later + 45.minutes
+        queue.schedule(transaction, "report", Jobs::Interval.new(1.hour, 15.minutes), Mail.new)
+        find_schedule(queue, transaction, "report").next_at.should eq later + 45.minutes
 
-        expect_raises(ArgumentError) { queue.schedule(connection, "x", HOURLY, Mail.new(max_attempts: 0)) }
+        expect_raises(ArgumentError) { queue.schedule(transaction, "x", HOURLY, Mail.new(max_attempts: 0)) }
       end
     end
   end
@@ -499,18 +493,17 @@ describe "Jobs::Queue schedules" do
     with_db do |db|
       queue = queue_at(Clock.new)
       db.write do |transaction|
-        connection = transaction.connection
-        queue.next_tick(connection, [] of String).should be_nil
-        queue.schedule(connection, "b", HOURLY, Mail.new)
-        queue.schedule(connection, "a", Jobs::Interval.new(1.day), Mail.new)
-        queue.schedules(connection).map(&.name).should eq ["a", "b"]
-        queue.next_tick(connection, [] of String).should eq Time.utc(2026, 12, 1, 10)
-        queue.next_tick(connection, ["b"]).should eq Time.utc(2026, 12, 2)
+        queue.next_tick(transaction, [] of String).should be_nil
+        queue.schedule(transaction, "b", HOURLY, Mail.new)
+        queue.schedule(transaction, "a", Jobs::Interval.new(1.day), Mail.new)
+        queue.schedules(transaction).map(&.name).should eq ["a", "b"]
+        queue.next_tick(transaction, [] of String).should eq Time.utc(2026, 12, 1, 10)
+        queue.next_tick(transaction, ["b"]).should eq Time.utc(2026, 12, 2)
 
-        queue.unschedule(connection, "b").should be_true
-        queue.unschedule(connection, "b").should be_false
-        queue.find_schedule(connection, "b").should be_nil
-        queue.next_tick(connection, [] of String).should eq Time.utc(2026, 12, 2)
+        queue.unschedule(transaction, "b").should be_true
+        queue.unschedule(transaction, "b").should be_false
+        queue.find_schedule(transaction, "b").should be_nil
+        queue.next_tick(transaction, [] of String).should eq Time.utc(2026, 12, 2)
       end
     end
   end
@@ -519,15 +512,14 @@ describe "Jobs::Queue schedules" do
     with_db do |db|
       queue = queue_at(Clock.new)
       db.write do |transaction|
-        connection = transaction.connection
-        queue.schedule(connection, "daily", Jobs::Interval.new(1.day), Mail.new)
-        queue.schedule(connection, "hourly", HOURLY, Mail.new)
-        queue.schedule(connection, "minutely", Jobs::Interval.new(1.minute), Mail.new)
+        queue.schedule(transaction, "daily", Jobs::Interval.new(1.day), Mail.new)
+        queue.schedule(transaction, "hourly", HOURLY, Mail.new)
+        queue.schedule(transaction, "minutely", Jobs::Interval.new(1.minute), Mail.new)
         none = [] of String
-        queue.due_schedules(connection, NOW, none, 10).should be_empty
-        queue.due_schedules(connection, NOW + 30.minutes, none, 10).map(&.name).should eq ["minutely", "hourly"]
-        queue.due_schedules(connection, NOW + 30.minutes, ["minutely"], 10).map(&.name).should eq ["hourly"]
-        queue.due_schedules(connection, NOW + 30.minutes, none, 1).map(&.name).should eq ["minutely"]
+        queue.due_schedules(transaction, NOW, none, 10).should be_empty
+        queue.due_schedules(transaction, NOW + 30.minutes, none, 10).map(&.name).should eq ["minutely", "hourly"]
+        queue.due_schedules(transaction, NOW + 30.minutes, ["minutely"], 10).map(&.name).should eq ["hourly"]
+        queue.due_schedules(transaction, NOW + 30.minutes, none, 1).map(&.name).should eq ["minutely"]
       end
     end
   end
@@ -536,15 +528,14 @@ describe "Jobs::Queue schedules" do
     with_db do |db|
       queue = queue_at(Clock.new)
       db.write do |transaction|
-        connection = transaction.connection
-        queue.schedule(connection, "report", HOURLY, Mail.new)
-        at = find_schedule(queue, connection, "report").next_at
-        queue.advance(connection, "report", at, at + 1.hour, at).should be_true
-        queue.advance(connection, "report", at, at + 1.hour, at).should be_false
-        queue.advance(connection, "missing", at, at + 1.hour, nil).should be_false
+        queue.schedule(transaction, "report", HOURLY, Mail.new)
+        at = find_schedule(queue, transaction, "report").next_at
+        queue.advance(transaction, "report", at, at + 1.hour, at).should be_true
+        queue.advance(transaction, "report", at, at + 1.hour, at).should be_false
+        queue.advance(transaction, "missing", at, at + 1.hour, nil).should be_false
 
-        queue.advance(connection, "report", at + 1.hour, at + 2.hours, nil).should be_true
-        advanced = find_schedule(queue, connection, "report")
+        queue.advance(transaction, "report", at + 1.hour, at + 2.hours, nil).should be_true
+        advanced = find_schedule(queue, transaction, "report")
         {advanced.next_at, advanced.last_at}.should eq({at + 2.hours, at})
       end
     end
@@ -554,14 +545,13 @@ describe "Jobs::Queue schedules" do
     with_db do |db|
       queue = queue_at(Clock.new)
       db.write do |transaction|
-        connection = transaction.connection
-        queue.schedule(connection, "report", HOURLY, Report.new(1, priority: 2, key: "report"))
-        schedule = find_schedule(queue, connection, "report")
+        queue.schedule(transaction, "report", HOURLY, Report.new(1, priority: 2, key: "report"))
+        schedule = find_schedule(queue, transaction, "report")
         at = NOW - 1.minute
-        id = queue.enqueue_scheduled(connection, schedule, at) || fail "not enqueued"
-        queue.enqueue_scheduled(connection, schedule, at + 1.hour).should be_nil
+        id = queue.enqueue_scheduled(transaction, schedule, at) || fail "not enqueued"
+        queue.enqueue_scheduled(transaction, schedule, at + 1.hour).should be_nil
 
-        job = queue.find(connection, id) || fail "not found"
+        job = queue.find(transaction, id) || fail "not found"
         {job.kind, job.priority, job.run_at, job.key, job.status}.should eq({"report", 2, at, "report", Jobs::Status::Queued})
         job.payload["n"].should eq 1
       end

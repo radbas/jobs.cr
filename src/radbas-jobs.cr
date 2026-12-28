@@ -2,13 +2,13 @@ require "radbas-sqlite"
 require "json"
 require "log"
 
-# A durable job queue in SQLite. Only SQLite: radbas-sqlite provides the connection API, the SQL
-# is SQLite's.
+# A durable job queue in SQLite. Only SQLite: radbas-sqlite provides the transactions, the SQL is
+# SQLite's.
 #
-# A job is a `Payload` type. `Queue` is stateless SQL on a connection it is handed, so a job is
+# A job is a `Payload` type. `Queue` is stateless SQL in a transaction it is handed, so a job is
 # enqueued in the caller's transaction, together with the write that causes it. `Runner` claims
 # and runs jobs with worker fibers, and `Scheduler` handles time: it enqueues the jobs of stored
-# schedules and deletes finished jobs. `Connector` hands them connections. Delivery is at least
+# schedules and deletes finished jobs. `Connector` hands them transactions. Delivery is at least
 # once.
 module Radbas::Jobs
   VERSION = "0.4.0"

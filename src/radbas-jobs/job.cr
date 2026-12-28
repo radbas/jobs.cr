@@ -52,21 +52,21 @@ class Radbas::Jobs::Job
     raise Cancelled.new("the run was cancelled") if cancelled?
   end
 
-  # Records that the job succeeded, in the transaction of *connection*: for a handler whose work
-  # is writes to the same database, so they and the job's end commit together, once.
+  # Records that the job succeeded, in *transaction*: for a handler whose work is writes to the
+  # same database, so they and the job's end commit together, once.
   #
   # Raises `Cancelled` if the lease was lost, so the transaction rolls back.
   #
   # ```
   # runner.handle(Archive) do |archive, job|
-  #   connector.transaction do |connection|
-  #     connection.exec "UPDATE documents SET archived = 1 WHERE id = ?", archive.document_id
-  #     job.complete(connection)
+  #   connector.transaction do |transaction|
+  #     transaction.exec "UPDATE documents SET archived = 1 WHERE id = ?", archive.document_id
+  #     job.complete(transaction)
   #   end
   # end
   # ```
-  def complete(connection : Radbas::SQLite::Connection) : Nil
-    raise Cancelled.new("the job's lease was lost") unless @queue.succeed(connection, self)
+  def complete(transaction : Radbas::SQLite::Transaction) : Nil
+    raise Cancelled.new("the job's lease was lost") unless @queue.succeed(transaction, self)
     @completed.set(true)
   end
 

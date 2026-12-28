@@ -61,7 +61,7 @@ test_payload Other, "other"
 # A fresh in-memory database with the jobs table, on a single connection.
 def with_db(&)
   db = Radbas::SQLite::Database.new(":memory:")
-  db.write { |transaction| Jobs::Schema.create(transaction.connection) }
+  db.write { |transaction| Jobs::Schema.create(transaction) }
   yield db
 ensure
   db.try &.close

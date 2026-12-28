@@ -4,7 +4,7 @@
 
 A durable job queue for Crystal in SQLite, with workers, retries and schedules. No Redis or other queue service: the jobs live in a table of your database, and a job is enqueued in your own transaction, together with the write that causes it.
 
-It needs Crystal 1.22 or later and works with SQLite only, 3.45 or later. Its only dependency is [radbas-sqlite](https://github.com/radbas/sqlite.cr), whose types it takes (`Radbas::SQLite::Database`, `Radbas::SQLite::Connection`). Its SQL is SQLite's: other databases aren't supported.
+It needs Crystal 1.22 or later and works with SQLite only, 3.46 or later. Its only dependency is [radbas-sqlite](https://github.com/radbas/sqlite.cr), whose types it takes (`Radbas::SQLite::Database`, `Radbas::SQLite::Transaction`). Its SQL is SQLite's: other databases aren't supported.
 
 ## Installation
 
@@ -25,7 +25,7 @@ It needs Crystal 1.22 or later and works with SQLite only, 3.45 or later. Its on
 require "radbas-jobs"
 
 database = Radbas::SQLite::Database.new("./data.db")
-database.write { |transaction| Radbas::Jobs::Schema.create(transaction.connection) }
+database.write { |transaction| Radbas::Jobs::Schema.create(transaction) }
 
 connector = Radbas::Jobs::DatabaseConnector.new(database)
 queue = Radbas::Jobs::Queue.new
@@ -50,13 +50,13 @@ runner.start
 # Enqueue a job, in a transaction of yours.
 database.write do |transaction|
   transaction.exec "INSERT INTO orders (id) VALUES (?)", 42
-  queue.enqueue(transaction.connection, SendMail.new("john@example.com"))
+  queue.enqueue(transaction, SendMail.new("john@example.com"))
 end
 runner.notify # look now instead of at the next poll
 
 # Enqueue a job at 17 minutes past every hour. Storing it at every start moves nothing.
-connector.transaction do |connection|
-  queue.schedule(connection, "cleanup", Radbas::Jobs::Interval.new(1.hour, 17.minutes), Cleanup.new)
+connector.transaction do |transaction|
+  queue.schedule(transaction, "cleanup", Radbas::Jobs::Interval.new(1.hour, 17.minutes), Cleanup.new)
 end
 scheduler = Radbas::Jobs::Scheduler.new(connector, queue)
 scheduler.start
@@ -114,13 +114,13 @@ end
 
 ## The queue
 
-`Queue` is stateless SQL on a `Radbas::SQLite::Connection` you hand in, e.g. `transaction.connection` in a `database.write`, and it never starts a transaction itself:
+`Queue` is stateless SQL in a `Radbas::SQLite::Transaction` you hand in, e.g. the one of a `database.write`, and it never starts a transaction itself:
 
-- `enqueue(connection, payload, run_at = now)` adds the job and returns its id, or `nil` if its key is taken.
+- `enqueue(transaction, payload, run_at = now)` adds the job and returns its id, or `nil` if its key is taken.
 - `schedule`, `unschedule`, `schedules` and `find_schedule` manage the stored schedules, see The scheduler.
 - `find`, `list`, `counts`, `retry` and `cancel` inspect and manage jobs, see below.
 
-Its tables are `jobs` and `jobs_schedules`. `Schema.create` skips the tables and indexes that exist, so it can run on every start. For others, pass the name to `Queue.new("…")` and `Schema.create(connection, "…")`: the schedules table is the name with `_schedules`. `Queue.new(clock: …)` sets the clock of every write, e.g. a fixed one in specs.
+Its tables are `jobs` and `jobs_schedules`. `Schema.create` skips the tables and indexes that exist, so it can run on every start. For others, pass the name to `Queue.new("…")` and `Schema.create(transaction, "…")`: the schedules table is the name with `_schedules`. `Queue.new(clock: …)` sets the clock of every write, e.g. a fixed one in specs.
 
 A job is `scheduled` until its `run_at` has come, then `queued`, then `running` while a worker holds its lease, and ends `succeeded`, `dead` or `cancelled`. An attempt that failed with attempts left makes it `scheduled` again, after the backoff of its type, with the error kept in `last_error`.
 
@@ -130,10 +130,10 @@ With a `job_key`, a job is not added while another job with the same key is acti
 
 ### Inspecting and managing jobs
 
-- `find(connection, id)` returns a `JobInfo`, and `list(connection, status:, kind:, limit:, before_id:)` the newest jobs, page by page.
-- `counts(connection)` tells how many jobs there are of each kind and status.
-- `retry(connection, id)` runs a scheduled, dead or cancelled job now, with at least one attempt left. It returns `false` if an active job has its key.
-- `cancel(connection, id)` cancels a job that didn't end. A running job's run is cancelled within a third of its lease, when its worker next extends the lease, from any process.
+- `find(transaction, id)` returns a `JobInfo`, and `list(transaction, status:, kind:, limit:, before_id:)` the newest jobs, page by page.
+- `counts(transaction)` tells how many jobs there are of each kind and status.
+- `retry(transaction, id)` runs a scheduled, dead or cancelled job now, with at least one attempt left. It returns `false` if an active job has its key.
+- `cancel(transaction, id)` cancels a job that didn't end. A running job's run is cancelled within a third of its lease, when its worker next extends the lease, from any process.
 
 ## The runner
 
@@ -168,13 +168,13 @@ others.handle(SendMail) { |mail| send_mail(mail.to) }
 
 ### Completing in your transaction
 
-A handler whose work is writes to the same database can record the job's end in the same transaction with `job.complete(connection)`: both commit together, so the job's effect happens once. If the lease was lost, `complete` raises `Cancelled` and the transaction rolls back.
+A handler whose work is writes to the same database can record the job's end in the same transaction with `job.complete(transaction)`: both commit together, so the job's effect happens once. If the lease was lost, `complete` raises `Cancelled` and the transaction rolls back.
 
 ```crystal
 runner.handle(Archive) do |archive, job|
-  connector.transaction do |connection|
-    connection.exec "UPDATE documents SET archived = 1 WHERE id = ?", archive.document_id
-    job.complete(connection)
+  connector.transaction do |transaction|
+    transaction.exec "UPDATE documents SET archived = 1 WHERE id = ?", archive.document_id
+    job.complete(transaction)
   end
 end
 ```
@@ -210,8 +210,8 @@ end
 
 A schedule is a row of `jobs_schedules`: a payload with a `Schedule` and the next time it is due. Since schedules are data, any process can add, change and delete them while the scheduler runs, in the same transaction as the write they belong to:
 
-- `schedule(connection, name, schedule, payload, catch_up = false)` adds the schedule *name*, or replaces it. If the `Schedule` stays the same, so does the next time: storing your schedules at every start moves nothing. A new or changed one is next due at its first time from now.
-- `unschedule(connection, name)` deletes it. `schedules(connection)` and `find_schedule(connection, name)` return `ScheduleInfo`s, for an admin page.
+- `schedule(transaction, name, schedule, payload, catch_up = false)` adds the schedule *name*, or replaces it. If the `Schedule` stays the same, so does the next time: storing your schedules at every start moves nothing. A new or changed one is next due at its first time from now.
+- `unschedule(transaction, name)` deletes it. `schedules(transaction)` and `find_schedule(transaction, name)` return `ScheduleInfo`s, for an admin page.
 
 A schedule's jobs take the settings of its payload's type, the key included: while the job of an earlier time is still active, a time is skipped, so runs don't overlap. To run a schedule's job now, enqueue its payload.
 
@@ -251,7 +251,7 @@ Radbas::Jobs::Scheduler.new(connector, queue, retention: Radbas::Jobs::Retention
 
 ## Connecting to your storage
 
-Runner and scheduler call the queue through a `Connector`, with each call in a transaction of its own: `transaction` for writes and `read` for reads. `DatabaseConnector` runs them in `write` and `read` of the `Radbas::SQLite::Database` you pass, the one your application writes to as well: the jobs' writes take the same fiber-aware lock as yours and start with `BEGIN IMMEDIATE`, since in WAL mode a deferred transaction that reads and then writes fails with `SQLITE_BUSY`. A call inside a transaction of the current fiber joins it, as a savepoint for a write. If your application has a storage layer of its own around the database, implement `Connector` on it instead.
+Runner and scheduler call the queue through a `Connector`, with each call in a transaction of its own: `transaction` for writes and `read` for reads. `DatabaseConnector` runs them in `write` and `read` of the `Radbas::SQLite::Database` you pass, the one your application writes to as well: the jobs' writes take the same fiber-aware lock as yours and start with `BEGIN IMMEDIATE`, since in WAL mode a deferred transaction that reads and then writes fails with `SQLITE_BUSY`. A call inside a transaction of the current fiber joins it, as a savepoint for a write. If your application has a storage layer of its own around the database, implement `Connector` on it instead, with the same nesting: the scheduler enqueues each schedule of a batch in a `transaction` inside the batch's, which must be a savepoint, so a schedule that fails rolls back alone.
 
 ## Testing
 
@@ -265,7 +265,7 @@ A job runs at least once, not exactly once: a worker can crash after the work an
 
 ## Development
 
-The specs need the SQLite library, 3.45 or later (e.g. `libsqlite3-dev` on Debian and Ubuntu).
+The specs need the SQLite library, 3.46 or later (e.g. `libsqlite3-dev` on Debian and Ubuntu).
 
 ```sh
 shards install

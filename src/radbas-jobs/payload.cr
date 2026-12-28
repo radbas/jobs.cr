@@ -26,7 +26,7 @@
 #   end
 # end
 #
-# queue.enqueue(connection, SyncUser.new(42))
+# queue.enqueue(transaction, SyncUser.new(42))
 # runner.handle(SyncUser) { |sync, job| sync_user(sync.user_id) }
 # ```
 module Radbas::Jobs::Payload

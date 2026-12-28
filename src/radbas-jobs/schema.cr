@@ -78,9 +78,9 @@ module Radbas::Jobs::Schema
     statements(table).join { |statement| "#{statement};\n" }
   end
 
-  # Creates the table *table* and its schedules table on *connection*, skipping what exists, so it
+  # Creates the table *table* and its schedules table in *transaction*, skipping what exists, so it
   # can run on every start.
-  def create(connection : Radbas::SQLite::Connection, table : String = "jobs") : Nil
-    statements(table).each { |statement| connection.exec(statement) }
+  def create(transaction : Radbas::SQLite::Transaction, table : String = "jobs") : Nil
+    statements(table).each { |statement| transaction.exec(statement) }
   end
 end

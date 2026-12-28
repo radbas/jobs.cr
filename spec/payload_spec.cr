@@ -70,10 +70,9 @@ describe Jobs::Payload do
   it "enqueues with its type's settings" do
     with_db do |db|
       db.write do |transaction|
-        connection = transaction.connection
         queue = Jobs::Queue.new
-        id = queue.enqueue(connection, SendMail.new("john@example.com", urgent: true)) || fail "not added"
-        info = queue.find(connection, id) || fail "not found"
+        id = queue.enqueue(transaction, SendMail.new("john@example.com", urgent: true)) || fail "not added"
+        info = queue.find(transaction, id) || fail "not found"
         {info.kind, info.priority, info.max_attempts, info.key}.should eq({"send_mail", 9, 2, nil})
         info.payload.should eq JSON.parse(%({"to":"john@example.com","urgent":true}))
       end
@@ -83,12 +82,11 @@ describe Jobs::Payload do
   it "enqueues with its key: one active job per key" do
     with_db do |db|
       db.write do |transaction|
-        connection = transaction.connection
         queue = Jobs::Queue.new
-        first = queue.enqueue(connection, SyncUser.new(1)) || fail "not added"
-        queue.find(connection, first).try(&.key).should eq "sync:user:1"
-        queue.enqueue(connection, SyncUser.new(1)).should be_nil
-        queue.enqueue(connection, SyncUser.new(2)).should_not be_nil
+        first = queue.enqueue(transaction, SyncUser.new(1)) || fail "not added"
+        queue.find(transaction, first).try(&.key).should eq "sync:user:1"
+        queue.enqueue(transaction, SyncUser.new(1)).should be_nil
+        queue.enqueue(transaction, SyncUser.new(2)).should_not be_nil
       end
     end
   end
@@ -96,7 +94,7 @@ describe Jobs::Payload do
   it "runs with its payload and the job" do
     with_db do |db|
       seen = Channel({String, Int64, Int32}).new(1)
-      id = db.write { |transaction| Jobs::Queue.new.enqueue(transaction.connection, Greet.new("John")) } || fail "not added"
+      id = db.write { |transaction| Jobs::Queue.new.enqueue(transaction, Greet.new("John")) } || fail "not added"
       runner = runner(db).handle(Greet) { |greet, job| seen.send({greet.name, job.id, job.attempt}) }
       runner.kinds.should eq ["Greet"]
       runner.drain.should eq 1
@@ -108,7 +106,7 @@ describe Jobs::Payload do
   it "fails with its type's backoff" do
     with_db do |db|
       queue = Jobs::Queue.new(clock: -> { NOW })
-      id = db.write { |transaction| queue.enqueue(transaction.connection, SendMail.new("a")) } || fail "not added"
+      id = db.write { |transaction| queue.enqueue(transaction, SendMail.new("a")) } || fail "not added"
       runner(db, queue).handle(SendMail) { raise "boom" }.drain.should eq 1
       failed = row(db, id)
       {failed.status, failed.run_at}.should eq({"scheduled", Jobs.format_time(NOW + 1.hour)})
@@ -133,14 +131,13 @@ describe Jobs::Payload do
   it "is scheduled with its type's settings" do
     with_db do |db|
       db.write do |transaction|
-        connection = transaction.connection
         queue = Jobs::Queue.new
-        queue.schedule(connection, "mail", Jobs::Interval.new(1.hour), SendMail.new("ops@example.com"))
-        stored = queue.find_schedule(connection, "mail") || fail "not stored"
+        queue.schedule(transaction, "mail", Jobs::Interval.new(1.hour), SendMail.new("ops@example.com"))
+        stored = queue.find_schedule(transaction, "mail") || fail "not stored"
         {stored.kind, stored.priority, stored.max_attempts, stored.key}.should eq({"send_mail", 1, 2, nil})
         stored.payload.should eq JSON.parse(%({"to":"ops@example.com","urgent":false}))
-        queue.schedule(connection, "sync", Jobs::Interval.new(1.hour), SyncUser.new(1))
-        queue.find_schedule(connection, "sync").try(&.key).should eq "sync:user:1"
+        queue.schedule(transaction, "sync", Jobs::Interval.new(1.hour), SyncUser.new(1))
+        queue.find_schedule(transaction, "sync").try(&.key).should eq "sync:user:1"
       end
     end
   end

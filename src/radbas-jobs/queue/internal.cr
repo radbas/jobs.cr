@@ -13,54 +13,54 @@ class Radbas::Jobs::Queue
   # Claims the next job of one of *kinds* for *lease*: the first queued one, or a running one
   # whose lease expired. First, the due scheduled jobs become queued, and expired leases on their
   # last attempt end `dead`.
-  def claim(connection : Radbas::SQLite::Connection, kinds : Array(String), lease : Time::Span) : Job?
+  def claim(transaction : Radbas::SQLite::Transaction, kinds : Array(String), lease : Time::Span) : Job?
     return if kinds.empty?
     now = self.now
     stamp = Jobs.format_time(now)
     json_kinds = kinds.to_json
     sql = promote_sql
-    kinds.each { |kind| connection.exec(sql, stamp, kind, stamp, PROMOTE_LIMIT) }
+    kinds.each { |kind| transaction.exec(sql, stamp, kind, stamp, PROMOTE_LIMIT) }
     sql = expire_sql
-    connection.exec(sql, stamp, stamp, stamp, json_kinds)
+    transaction.exec(sql, stamp, stamp, stamp, json_kinds)
     sql = claim_sql
     args = [Jobs.format_time(now + lease), stamp, json_kinds, json_kinds, stamp]
-    connection.query_one?(sql, args: args, &->read_job(Radbas::SQLite::Row))
+    transaction.query_one?(sql, args: args, &->read_job(Radbas::SQLite::Row))
   end
 
   # :nodoc:
   # When the next job of one of *kinds* is due, `nil` if there are none. Only reads, so idle
   # workers can poll without a write transaction.
-  def next_due(connection : Radbas::SQLite::Connection, kinds : Array(String)) : Time?
+  def next_due(transaction : Radbas::SQLite::Transaction, kinds : Array(String)) : Time?
     return if kinds.empty?
     json_kinds = kinds.to_json
     sql = next_due_sql
-    due = connection.scalar(sql, Jobs.format_time(now), json_kinds, json_kinds, json_kinds)
+    due = transaction.scalar(sql, Jobs.format_time(now), json_kinds, json_kinds, json_kinds)
     due.as?(String).try { |value| Jobs.parse_time(value) }
   end
 
   # :nodoc:
   # Extends the lease of *job* by *lease* from now. `false` means the lease was lost: another
   # worker claimed the job after it expired, or it was cancelled.
-  def extend(connection : Radbas::SQLite::Connection, job : Job, lease : Time::Span) : Bool
-    fenced(connection, job, "lease_until = ?", Jobs.format_time(now + lease))
+  def extend(transaction : Radbas::SQLite::Transaction, job : Job, lease : Time::Span) : Bool
+    fenced(transaction, job, "lease_until = ?", Jobs.format_time(now + lease))
   end
 
   # :nodoc:
   # Records that *job* succeeded. `false` means the lease was lost, see `#extend`.
-  def succeed(connection : Radbas::SQLite::Connection, job : Job) : Bool
+  def succeed(transaction : Radbas::SQLite::Transaction, job : Job) : Bool
     stamp = Jobs.format_time(now)
-    fenced(connection, job, "status = 'succeeded', lease_until = NULL, updated_at = ?, finished_at = ?", stamp, stamp)
+    fenced(transaction, job, "status = 'succeeded', lease_until = NULL, updated_at = ?, finished_at = ?", stamp, stamp)
   end
 
   # :nodoc:
   # Records that *job* failed with *error*: it runs again after *delay*, or is `dead` after its
   # last attempt. `false` means the lease was lost, see `#extend`.
-  def fail(connection : Radbas::SQLite::Connection, job : Job, error : String, delay : Time::Span) : Bool
-    return discard(connection, job, error) if job.last_attempt?
+  def fail(transaction : Radbas::SQLite::Transaction, job : Job, error : String, delay : Time::Span) : Bool
+    return discard(transaction, job, error) if job.last_attempt?
     now = self.now
     run_at = Jobs.truncate_time(now + delay)
     fenced(
-      connection,
+      transaction,
       job,
       "status = ?, run_at = ?, lease_until = NULL, last_error = ?, updated_at = ?",
       waiting(run_at, now).sql,
@@ -73,10 +73,10 @@ class Radbas::Jobs::Queue
   # :nodoc:
   # Records that *job* failed with *error* for good: it is `dead`, whatever attempts are left.
   # `false` means the lease was lost, see `#extend`.
-  def discard(connection : Radbas::SQLite::Connection, job : Job, error : String) : Bool
+  def discard(transaction : Radbas::SQLite::Transaction, job : Job, error : String) : Bool
     stamp = Jobs.format_time(now)
     fenced(
-      connection,
+      transaction,
       job,
       "status = 'dead', lease_until = NULL, last_error = ?, updated_at = ?, finished_at = ?",
       error,
@@ -88,11 +88,11 @@ class Radbas::Jobs::Queue
   # :nodoc:
   # Puts *job* back to run after *delay* without using up an attempt. `false` means the lease was
   # lost, see `#extend`.
-  def snooze(connection : Radbas::SQLite::Connection, job : Job, delay : Time::Span) : Bool
+  def snooze(transaction : Radbas::SQLite::Transaction, job : Job, delay : Time::Span) : Bool
     now = self.now
     run_at = Jobs.truncate_time(now + delay)
     fenced(
-      connection,
+      transaction,
       job,
       "status = ?, run_at = ?, lease_until = NULL, attempts = attempts - 1, updated_at = ?",
       waiting(run_at, now).sql,
@@ -103,9 +103,9 @@ class Radbas::Jobs::Queue
 
   # :nodoc:
   # Deletes up to *limit* jobs with *status* that finished more than *age* ago. Returns how many.
-  def prune(connection : Radbas::SQLite::Connection, status : Status, age : Time::Span, limit : Int32) : Int64
+  def prune(transaction : Radbas::SQLite::Transaction, status : Status, age : Time::Span, limit : Int32) : Int64
     sql = prune_sql
-    connection.exec(sql, status.sql, Jobs.format_time(now - age), limit)
+    transaction.exec(sql, status.sql, Jobs.format_time(now - age), limit)
   end
 
   # :nodoc:
@@ -191,7 +191,7 @@ class Radbas::Jobs::Queue
   end
 
   private def insert(
-    connection : Radbas::SQLite::Connection,
+    transaction : Radbas::SQLite::Transaction,
     kind : String,
     payload : String,
     run_at : Time?,
@@ -221,7 +221,7 @@ class Radbas::Jobs::Queue
       stamp,
       stamp,
     ] of Radbas::SQLite::Argument
-    connection.query_one?(sql, args: args, as: Int64)
+    transaction.query_one?(sql, args: args, as: Int64)
   end
 
   # The status of a job that waits for *run_at*: only a due job is queued.
@@ -230,10 +230,10 @@ class Radbas::Jobs::Queue
   end
 
   # Updates *job* with *set*, only while this claim holds the lease.
-  private def fenced(connection : Radbas::SQLite::Connection, job : Job, set : String, *values : String) : Bool
+  private def fenced(transaction : Radbas::SQLite::Transaction, job : Job, set : String, *values : String) : Bool
     sql = "UPDATE #{@table} SET #{set} WHERE id = ? AND status = 'running' AND claims = ?"
     args = values.to_a.map(&.as(Radbas::SQLite::Argument)).push(job.id, job.claim)
-    connection.exec(sql, args: args) == 1
+    transaction.exec(sql, args: args) == 1
   end
 
   private def read_job(row : Radbas::SQLite::Row) : Job
